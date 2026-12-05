@@ -1542,8 +1542,7 @@ final class StatusBarController: NSObject {
 
             if let accounts = result.accounts, !accounts.isEmpty {
                 for account in accounts {
-                    let accountId = subscriptionAccountId(details: account.details, fallback: account.accountId)
-                    keys.insert(SubscriptionSettingsManager.shared.subscriptionKey(for: identifier, accountId: accountId))
+                    keys.insert(SubscriptionSettingsManager.shared.subscriptionKey(for: identifier, accountId: account.subscriptionId))
                 }
             } else {
                 let accountId = subscriptionAccountId(details: result.details)
@@ -2184,7 +2183,13 @@ final class StatusBarController: NSObject {
                         if item.isEnabled,
                            let details = account.details,
                            details.hasAnyValue {
-                            item.submenu = createDetailSubmenu(details, identifier: identifier, accountId: account.subscriptionId, balanceInfos: nil)
+                            item.submenu = createDetailSubmenu(
+                                details,
+                                identifier: identifier,
+                                accountId: account.accountId,
+                                subscriptionId: account.subscriptionId,
+                                balanceInfos: nil
+                            )
                         }
 
                         menu.insertItem(item, at: insertIndex)

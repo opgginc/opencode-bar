@@ -383,12 +383,25 @@ final class CodexProvider: ProviderProtocol {
             sourcePriority(lhs.source) > sourcePriority(rhs.source)
         }
 
+        // Include accounts that failed this refresh so a visible workspace keeps its subscription key.
+        var workspaceIdsByEmail: [String: Set<String>] = [:]
+        let identities = accounts.map { (TokenManager.shared.openAIWorkspaceId(for: $0), $0.email) }
+            + sorted.map { ($0.workspaceId, $0.details.email) }
+        for (workspaceId, email) in identities {
+            if let workspaceId, let email = ProviderAccountResult.normalizedSubscriptionEmail(email) {
+                workspaceIdsByEmail[email, default: []].insert(workspaceId)
+            }
+        }
+
         let accountResults: [ProviderAccountResult] = sorted.enumerated().map { index, candidate in
-            ProviderAccountResult(
+            let email = ProviderAccountResult.normalizedSubscriptionEmail(candidate.details.email)
+            let sharesEmail = (email.flatMap { workspaceIdsByEmail[$0]?.count } ?? 0) > 1
+            return ProviderAccountResult(
                 accountIndex: index,
                 accountId: candidate.accountId,
                 usage: candidate.usage,
-                details: candidate.details
+                details: candidate.details,
+                subscriptionIdOverride: sharesEmail ? (candidate.workspaceId ?? knownAccountId(candidate.accountId)) : nil
             )
         }
 
@@ -404,6 +417,8 @@ final class CodexProvider: ProviderProtocol {
 
     private struct CodexAccountCandidate {
         let accountId: String?
+        /// Comparable ChatGPT workspace ID; nil when the source only has a local ID.
+        let workspaceId: String?
         let usage: ProviderUsage
         let details: DetailedUsage
         let sourceLabels: [String]
@@ -472,7 +487,8 @@ final class CodexProvider: ProviderProtocol {
         }
 
         return CodexAccountCandidate(
-            accountId: primary.accountId,
+            accountId: primary.accountId ?? secondary.accountId,
+            workspaceId: primary.workspaceId ?? secondary.workspaceId,
             usage: primary.usage,
             details: mergedDetails,
             sourceLabels: mergedLabels,
@@ -530,15 +546,20 @@ final class CodexProvider: ProviderProtocol {
         } catch {
             if (error as? HTTPFailure)?.status == 401,
                endpointConfiguration.mode == .directChatGPT,
+               account.credentialType == .oauthBearer,
                let accountID = account.accountId, !accountID.isEmpty,
                let alternate = account.alternateAccounts.first(where: {
-                   $0.accountId == accountID && !$0.accessToken.isEmpty
+                   $0.accountId == accountID && $0.credentialType == .oauthBearer && !$0.accessToken.isEmpty
                        && ($0.expiresAt.map { $0 > Date() } ?? true)
                }) {
                 try Task.checkCancellation()
                 logger.info("Retrying Codex usage with another local OAuth source after HTTP 401")
                 do {
-                    return try await fetchUsageForResolvedAccount(alternate, endpointConfiguration: endpointConfiguration)
+                    return try await fetchUsageForResolvedAccount(
+                        alternate,
+                        endpointConfiguration: endpointConfiguration,
+                        mergedIdentity: account
+                    )
                 } catch let alternateError {
                     throw AlternateAccountFailure(summary: [
                         failureDescription(for: account, error: error),
@@ -560,7 +581,8 @@ final class CodexProvider: ProviderProtocol {
 
     private func fetchUsageForResolvedAccount(
         _ account: OpenAIAuthAccount,
-        endpointConfiguration: CodexEndpointConfiguration
+        endpointConfiguration: CodexEndpointConfiguration,
+        mergedIdentity: OpenAIAuthAccount? = nil
     ) async throws -> CodexAccountCandidate {
         let url = try codexUsageURL(for: endpointConfiguration, account: account)
 
@@ -595,11 +617,21 @@ final class CodexProvider: ProviderProtocol {
             endpointConfiguration: endpointConfiguration
         )
         logger.info("Codex usage decoded after HTTP 200 using \(self.sourceLabel(account.source), privacy: .public)")
+
+        var details = decodedPayload.details
+        var sourceLabels = account.sourceLabels.isEmpty ? [sourceLabel(account.source)] : account.sourceLabels
+        if let mergedIdentity {
+            // The credential owns the request and auth source. The merged account owns the displayed identity.
+            details.email = mergedIdentity.email ?? details.email
+            sourceLabels = mergeSourceLabels(mergedIdentity.sourceLabels, sourceLabels)
+            details.authUsageSummary = sourceSummary(sourceLabels, fallback: sourceLabel(account.source))
+        }
         return CodexAccountCandidate(
-            accountId: account.accountId,
+            accountId: knownAccountId(mergedIdentity?.accountId ?? account.accountId),
+            workspaceId: TokenManager.shared.openAIWorkspaceId(for: mergedIdentity ?? account),
             usage: decodedPayload.usage,
-            details: decodedPayload.details,
-            sourceLabels: account.sourceLabels.isEmpty ? [sourceLabel(account.source)] : account.sourceLabels,
+            details: details,
+            sourceLabels: sourceLabels,
             source: account.source
         )
     }
@@ -645,6 +677,7 @@ final class CodexProvider: ProviderProtocol {
 
         return CodexAccountCandidate(
             accountId: account.accountId,
+            workspaceId: TokenManager.shared.openAIWorkspaceId(for: account),
             usage: ProviderUsage.quotaBased(remaining: remaining, entitlement: 100, overagePermitted: false),
             details: details,
             sourceLabels: sourceLabels,
@@ -745,7 +778,16 @@ final class CodexProvider: ProviderProtocol {
         return false
     }
 
+    private func knownAccountId(_ accountId: String?) -> String? {
+        let normalized = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized?.isEmpty == false ? normalized : nil
+    }
+
     private func isSameUsage(_ lhs: CodexAccountCandidate, _ rhs: CodexAccountCandidate) -> Bool {
+        if let lhsId = lhs.workspaceId, let rhsId = rhs.workspaceId, lhsId != rhsId {
+            return false
+        }
+
         let primaryMatch = sameUsageValue(lhs.details.dailyUsage, rhs.details.dailyUsage)
         let secondaryMatch = sameUsageValue(lhs.details.secondaryUsage, rhs.details.secondaryUsage)
         let primaryResetMatch = sameDate(lhs.details.primaryReset, rhs.details.primaryReset)

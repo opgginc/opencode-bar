@@ -2251,8 +2251,10 @@ final class TokenManager: @unchecked Sendable {
 
         let primaryDeduped = keyOrder.compactMap { accountsByKey[$0] }
 
-        // Secondary merge by email to bridge sources where one account is missing accountId
-        // but can still be identified by id_token email (Codex auth vs codex-lb).
+        // Bridge matching emails when either source lacks a comparable workspace ID.
+        func workspaceId(for account: OpenAIAuthAccount) -> String? {
+            openAIWorkspaceId(for: account)
+        }
         var emailIndexMap: [String: [Int]] = [:]
         var mergedResults: [OpenAIAuthAccount] = []
 
@@ -2265,9 +2267,8 @@ final class TokenManager: @unchecked Sendable {
 
             if let existingIndex = emailIndexMap[normalizedEmail]?.first(where: { index in
                 let existing = mergedResults[index]
-                guard isOpenCodeAndCodexOAuth(existing, account),
-                      let existingID = normalizedNonEmpty(existing.accountId),
-                      let accountID = normalizedNonEmpty(account.accountId) else { return true }
+                guard let existingID = workspaceId(for: existing),
+                      let accountID = workspaceId(for: account) else { return true }
                 return existingID == accountID
             }) {
                 let existing = mergedResults[existingIndex]
@@ -2286,6 +2287,20 @@ final class TokenManager: @unchecked Sendable {
         }
 
         return mergedResults
+    }
+
+    /// ChatGPT workspace ID that is comparable across auth sources, or nil when a source only
+    /// knows a local ID. codex-lb rows use a database-local ID, and plugin stores may fall back
+    /// to their own account IDs, so those sources only count when the ChatGPT ID is explicit.
+    func openAIWorkspaceId(for account: OpenAIAuthAccount) -> String? {
+        switch account.source {
+        case .opencodeAuth, .codexAuth:
+            return account.credentialType == .oauthBearer ? normalizedNonEmpty(account.accountId) : nil
+        case .codexLB:
+            return normalizedNonEmpty(account.externalUsageAccountId)
+        case .openCodeMultiAuth, .openCodeAnthropicAuthCodexCache:
+            return normalizedNonEmpty(decodeOpenAIAccessTokenPayload(account.accessToken)?.auth?.chatGPTAccountId)
+        }
     }
 
     private func isOpenCodeAndCodexOAuth(_ first: OpenAIAuthAccount, _ second: OpenAIAuthAccount) -> Bool {
