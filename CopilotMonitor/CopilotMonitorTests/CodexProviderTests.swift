@@ -85,6 +85,17 @@ final class CodexProviderTests: XCTestCase {
         XCTAssertEqual(CodexUsageURLProtocol.attempts.map(\.url), [url.absoluteString])
     }
 
+    func testExternalEndpointKeepsOpenCodeCredentialAfterLocalExpiry() async throws {
+        let url = try XCTUnwrap(URL(string: "https://usage.example.invalid/api/codex/usage"))
+        try await assertNoOAuthRetry(
+            status: 401,
+            openCodeExpiry: Date(timeIntervalSinceNow: -3600),
+            codexExpiry: Date(timeIntervalSinceNow: 3600),
+            mode: .external(usageURL: url)
+        )
+        XCTAssertEqual(CodexUsageURLProtocol.attempts.map(\.url), [url.absoluteString])
+    }
+
     private func assertNoOAuthRetry(
         status: Int,
         openCodeExpiry: Date,
@@ -143,7 +154,7 @@ final class CodexProviderTests: XCTestCase {
             )
         }
         return try await CodexProvider(session: session).fetch(
-            accounts: TokenManager.shared.dedupeOpenAIAccounts(accounts),
+            accounts: TokenManager.shared.dedupeOpenAIAccounts(accounts, endpointMode: mode),
             endpointConfiguration: CodexEndpointConfiguration(
                 mode: mode,
                 source: "fixture",

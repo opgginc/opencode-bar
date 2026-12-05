@@ -336,9 +336,11 @@ final class CodexProvider: ProviderProtocol {
     }
 
     func fetch() async throws -> ProviderResult {
-        try await fetch(
-            accounts: TokenManager.shared.getOpenAIAccounts(),
-            endpointConfiguration: TokenManager.shared.getCodexEndpointConfiguration()
+        let tokenManager = TokenManager.shared
+        let endpointConfiguration = tokenManager.getCodexEndpointConfiguration()
+        return try await fetch(
+            accounts: tokenManager.getOpenAIAccounts(endpointMode: endpointConfiguration.mode),
+            endpointConfiguration: endpointConfiguration
         )
     }
 

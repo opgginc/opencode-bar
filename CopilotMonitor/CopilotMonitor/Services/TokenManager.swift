@@ -2203,7 +2203,10 @@ final class TokenManager: @unchecked Sendable {
     }
 
     // Intentionally internal for unit coverage of source priority and cross-source account merging.
-    func dedupeOpenAIAccounts(_ accounts: [OpenAIAuthAccount]) -> [OpenAIAuthAccount] {
+    func dedupeOpenAIAccounts(
+        _ accounts: [OpenAIAuthAccount],
+        endpointMode: CodexEndpointMode = .directChatGPT
+    ) -> [OpenAIAuthAccount] {
         func priority(for source: OpenAIAuthSource) -> Int {
             switch source {
             case .opencodeAuth: return 3
@@ -2233,11 +2236,11 @@ final class TokenManager: @unchecked Sendable {
                 let accountPriority = priority(for: account.source)
                 let existingPriority = priority(for: existing.source)
                 if accountPriority > existingPriority {
-                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: account, fallback: existing)
+                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: account, fallback: existing, endpointMode: endpointMode)
                 } else if existingPriority > accountPriority {
-                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: existing, fallback: account)
+                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: existing, fallback: account, endpointMode: endpointMode)
                 } else {
-                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: existing, fallback: account)
+                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: existing, fallback: account, endpointMode: endpointMode)
                 }
                 continue
             }
@@ -2271,9 +2274,9 @@ final class TokenManager: @unchecked Sendable {
                 let accountPriority = priority(for: account.source)
                 let existingPriority = priority(for: existing.source)
                 if accountPriority > existingPriority {
-                    mergedResults[existingIndex] = mergeOpenAIAccount(primary: account, fallback: existing)
+                    mergedResults[existingIndex] = mergeOpenAIAccount(primary: account, fallback: existing, endpointMode: endpointMode)
                 } else {
-                    mergedResults[existingIndex] = mergeOpenAIAccount(primary: existing, fallback: account)
+                    mergedResults[existingIndex] = mergeOpenAIAccount(primary: existing, fallback: account, endpointMode: endpointMode)
                 }
                 continue
             }
@@ -2290,7 +2293,11 @@ final class TokenManager: @unchecked Sendable {
             && Set([first.source, second.source]) == [.opencodeAuth, .codexAuth]
     }
 
-    private func mergeOpenAIAccount(primary: OpenAIAuthAccount, fallback: OpenAIAuthAccount) -> OpenAIAuthAccount {
+    private func mergeOpenAIAccount(
+        primary: OpenAIAuthAccount,
+        fallback: OpenAIAuthAccount,
+        endpointMode: CodexEndpointMode
+    ) -> OpenAIAuthAccount {
         let primaryAccountId = primary.accountId?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackAccountId = fallback.accountId?
@@ -2313,7 +2320,9 @@ final class TokenManager: @unchecked Sendable {
         let now = Date()
         let primaryExpired = primary.expiresAt.map { $0 <= now } ?? false
         let fallbackValid = (fallback.expiresAt.map { $0 > now } ?? false) && !fallback.accessToken.isEmpty
-        if isOpenCodeAndCodexOAuth(primary, fallback),
+        // External usage services keep their existing credential selection.
+        if endpointMode == .directChatGPT,
+           isOpenCodeAndCodexOAuth(primary, fallback),
            let accountID = normalizedNonEmpty(primary.accountId),
            accountID == normalizedNonEmpty(fallback.accountId) {
             let useFallback = primaryExpired && !fallback.accessToken.isEmpty
@@ -3986,7 +3995,7 @@ final class TokenManager: @unchecked Sendable {
         )
     }
 
-    func getOpenAIAccounts() -> [OpenAIAuthAccount] {
+    func getOpenAIAccounts(endpointMode: CodexEndpointMode? = nil) -> [OpenAIAuthAccount] {
         var accounts: [OpenAIAuthAccount] = []
 
         if let configuredAPIKey = getOpenAIProviderAPIKeyWithSource() {
@@ -4068,7 +4077,8 @@ final class TokenManager: @unchecked Sendable {
             )
         }
 
-        let deduped = dedupeOpenAIAccounts(accounts)
+        let mode = endpointMode ?? getCodexEndpointConfiguration().mode
+        let deduped = dedupeOpenAIAccounts(accounts, endpointMode: mode)
         logger.info("OpenAI accounts discovered: \(deduped.count)")
         return deduped
     }
