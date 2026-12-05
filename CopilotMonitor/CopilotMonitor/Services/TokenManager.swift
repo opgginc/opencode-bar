@@ -431,6 +431,7 @@ struct OpenAIAuthAccount {
     let expiresAt: Date?
     let idToken: String?
     let cachedCodexUsage: CodexCachedUsageSnapshot?
+    let alternateAccounts: [OpenAIAuthAccount]
 
     init(
         accessToken: String,
@@ -444,7 +445,8 @@ struct OpenAIAuthAccount {
         refreshToken: String? = nil,
         expiresAt: Date? = nil,
         idToken: String? = nil,
-        cachedCodexUsage: CodexCachedUsageSnapshot? = nil
+        cachedCodexUsage: CodexCachedUsageSnapshot? = nil,
+        alternateAccounts: [OpenAIAuthAccount] = []
     ) {
         self.accessToken = accessToken
         self.accountId = accountId
@@ -458,6 +460,7 @@ struct OpenAIAuthAccount {
         self.expiresAt = expiresAt
         self.idToken = idToken
         self.cachedCodexUsage = cachedCodexUsage
+        self.alternateAccounts = alternateAccounts
     }
 }
 
@@ -816,10 +819,19 @@ private struct OpenAIAccessTokenPayload: Decodable {
 
     let auth: AuthClaims?
     let profile: ProfileClaims?
+    let exp: Double?
 
     enum CodingKeys: String, CodingKey {
         case auth = "https://api.openai.com/auth"
         case profile = "https://api.openai.com/profile"
+        case exp
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        auth = try container.decodeIfPresent(AuthClaims.self, forKey: .auth)
+        profile = try container.decodeIfPresent(ProfileClaims.self, forKey: .profile)
+        exp = try? container.decode(Double.self, forKey: .exp)
     }
 }
 
@@ -914,7 +926,19 @@ final class TokenManager: @unchecked Sendable {
     /// Path where search-keys.json was found
     private(set) var lastFoundSearchKeysPath: URL?
 
-    private init() {
+    private let homeDirectory: URL
+    private let environmentOverride: [String: String]?
+    private let systemCodexLBDirectory: URL?
+
+    private var credentialEnvironment: [String: String] {
+        environmentOverride ?? ProcessInfo.processInfo.environment
+    }
+
+    init(homeDirectory: URL? = nil, environment: [String: String]? = nil) {
+        self.homeDirectory = homeDirectory ?? FileManager.default.homeDirectoryForCurrentUser
+        self.environmentOverride = environment
+        self.systemCodexLBDirectory = homeDirectory == nil
+            ? URL(fileURLWithPath: "/var/lib/codex-lb", isDirectory: true) : nil
         logger.info("TokenManager initialized")
     }
 
@@ -925,11 +949,9 @@ final class TokenManager: @unchecked Sendable {
         envRelativePathComponents: [String],
         fallbackRelativePathComponents: [[String]]
     ) -> [URL] {
-        let fileManager = FileManager.default
-        let homeDir = fileManager.homeDirectoryForCurrentUser
         var candidates: [URL] = []
 
-        if let envBasePath = ProcessInfo.processInfo.environment[envVarName],
+        if let envBasePath = credentialEnvironment[envVarName],
            !envBasePath.isEmpty {
             let envURL = envRelativePathComponents.reduce(URL(fileURLWithPath: envBasePath)) { partial, component in
                 partial.appendingPathComponent(component)
@@ -938,7 +960,7 @@ final class TokenManager: @unchecked Sendable {
         }
 
         for relativeComponents in fallbackRelativePathComponents {
-            let fallbackURL = relativeComponents.reduce(homeDir) { partial, component in
+            let fallbackURL = relativeComponents.reduce(homeDirectory) { partial, component in
                 partial.appendingPathComponent(component)
             }
             candidates.append(fallbackURL)
@@ -972,10 +994,10 @@ final class TokenManager: @unchecked Sendable {
 
     /// Resolves OPENCODE_DB relative to the OpenCode data directory unless it is absolute.
     func getOpenCodeDatabasePath() -> URL {
-        let environment = ProcessInfo.processInfo.environment
+        let environment = credentialEnvironment
         let dataHome = normalizedNonEmpty(environment["XDG_DATA_HOME"])
             .map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share")
+            ?? homeDirectory.appendingPathComponent(".local/share")
         let dataDirectory = dataHome.appendingPathComponent("opencode")
         let configured = normalizedNonEmpty(environment["OPENCODE_DB"]) ?? "opencode.db"
         if configured.hasPrefix("/") {
@@ -1573,8 +1595,7 @@ final class TokenManager: @unchecked Sendable {
                 return cached
             }
 
-            let homeDir = FileManager.default.homeDirectoryForCurrentUser
-            let codexAuthPath = homeDir
+            let codexAuthPath = homeDirectory
                 .appendingPathComponent(".codex")
                 .appendingPathComponent("auth.json")
 
@@ -1642,14 +1663,15 @@ final class TokenManager: @unchecked Sendable {
 
     private func codexLBStorageCandidates() -> [CodexLBStoragePaths] {
         var basePaths: [URL] = []
-        if let customHome = ProcessInfo.processInfo.environment["CODEX_LB_HOME"],
+        if let customHome = credentialEnvironment["CODEX_LB_HOME"],
            !customHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             basePaths.append(URL(fileURLWithPath: customHome, isDirectory: true))
         }
 
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser
-        basePaths.append(homeDir.appendingPathComponent(".codex-lb", isDirectory: true))
-        basePaths.append(URL(fileURLWithPath: "/var/lib/codex-lb", isDirectory: true))
+        basePaths.append(homeDirectory.appendingPathComponent(".codex-lb", isDirectory: true))
+        if let systemCodexLBDirectory {
+            basePaths.append(systemCodexLBDirectory)
+        }
 
         var visited = Set<String>()
         return basePaths.compactMap { baseURL in
@@ -2159,6 +2181,7 @@ final class TokenManager: @unchecked Sendable {
         let accountId: String?
         let overrideAccountId: String?
         let email: String?
+        let tokenExpiry: Date?
     }
 
     private func resolvedOpenAIAuthMetadata(from oauth: OpenCodeAuth.OAuth?) -> ResolvedOpenAIAuthMetadata {
@@ -2174,7 +2197,8 @@ final class TokenManager: @unchecked Sendable {
         return ResolvedOpenAIAuthMetadata(
             accountId: tokenAccountId ?? overrideAccountId,
             overrideAccountId: overrideAccountId,
-            email: email
+            email: email,
+            tokenExpiry: accessTokenPayload?.exp.map { Date(timeIntervalSince1970: $0) }
         )
     }
 
@@ -2226,7 +2250,7 @@ final class TokenManager: @unchecked Sendable {
 
         // Secondary merge by email to bridge sources where one account is missing accountId
         // but can still be identified by id_token email (Codex auth vs codex-lb).
-        var emailIndexMap: [String: Int] = [:]
+        var emailIndexMap: [String: [Int]] = [:]
         var mergedResults: [OpenAIAuthAccount] = []
 
         for account in primaryDeduped {
@@ -2236,7 +2260,13 @@ final class TokenManager: @unchecked Sendable {
                 continue
             }
 
-            if let existingIndex = emailIndexMap[normalizedEmail] {
+            if let existingIndex = emailIndexMap[normalizedEmail]?.first(where: { index in
+                let existing = mergedResults[index]
+                guard isOpenCodeAndCodexOAuth(existing, account),
+                      let existingID = normalizedNonEmpty(existing.accountId),
+                      let accountID = normalizedNonEmpty(account.accountId) else { return true }
+                return existingID == accountID
+            }) {
                 let existing = mergedResults[existingIndex]
                 let accountPriority = priority(for: account.source)
                 let existingPriority = priority(for: existing.source)
@@ -2248,11 +2278,16 @@ final class TokenManager: @unchecked Sendable {
                 continue
             }
 
-            emailIndexMap[normalizedEmail] = mergedResults.count
+            emailIndexMap[normalizedEmail, default: []].append(mergedResults.count)
             mergedResults.append(account)
         }
 
         return mergedResults
+    }
+
+    private func isOpenCodeAndCodexOAuth(_ first: OpenAIAuthAccount, _ second: OpenAIAuthAccount) -> Bool {
+        first.credentialType == .oauthBearer && second.credentialType == .oauthBearer
+            && Set([first.source, second.source]) == [.opencodeAuth, .codexAuth]
     }
 
     private func mergeOpenAIAccount(primary: OpenAIAuthAccount, fallback: OpenAIAuthAccount) -> OpenAIAuthAccount {
@@ -2278,7 +2313,31 @@ final class TokenManager: @unchecked Sendable {
         let now = Date()
         let primaryExpired = primary.expiresAt.map { $0 <= now } ?? false
         let fallbackValid = (fallback.expiresAt.map { $0 > now } ?? false) && !fallback.accessToken.isEmpty
-        let useFallbackToken = primaryExpired && fallbackValid
+        if isOpenCodeAndCodexOAuth(primary, fallback),
+           let accountID = normalizedNonEmpty(primary.accountId),
+           accountID == normalizedNonEmpty(fallback.accountId) {
+            let useFallback = primaryExpired && !fallback.accessToken.isEmpty
+                && (fallback.expiresAt.map { $0 > now } ?? true)
+            let selected = useFallback ? fallback : primary
+            let alternate = useFallback ? primary : fallback
+            return OpenAIAuthAccount(
+                accessToken: selected.accessToken,
+                accountId: accountID,
+                externalUsageAccountId: selected.externalUsageAccountId ?? alternate.externalUsageAccountId,
+                email: selected.email ?? alternate.email,
+                authSource: selected.authSource,
+                sourceLabels: mergeSourceLabels(selected.sourceLabels, alternate.sourceLabels),
+                source: selected.source,
+                credentialType: selected.credentialType,
+                refreshToken: selected.refreshToken ?? alternate.refreshToken,
+                expiresAt: selected.expiresAt,
+                idToken: selected.idToken,
+                cachedCodexUsage: primary.cachedCodexUsage ?? fallback.cachedCodexUsage,
+                alternateAccounts: alternate.accessToken == selected.accessToken ? [] : [alternate]
+            )
+        }
+        let isNativeSource = primary.source == .opencodeAuth || primary.source == .codexAuth
+        let useFallbackToken = !isNativeSource && primaryExpired && fallbackValid
 
         return OpenAIAuthAccount(
             accessToken: useFallbackToken ? fallback.accessToken : primary.accessToken,
@@ -2292,11 +2351,13 @@ final class TokenManager: @unchecked Sendable {
             refreshToken: useFallbackToken
                 ? (normalizedNonEmpty(fallback.refreshToken) ?? normalizedNonEmpty(primary.refreshToken))
                 : (normalizedNonEmpty(primary.refreshToken) ?? normalizedNonEmpty(fallback.refreshToken)),
-            expiresAt: useFallbackToken ? fallback.expiresAt : (primary.expiresAt ?? fallback.expiresAt),
+            expiresAt: isNativeSource ? primary.expiresAt
+                : (useFallbackToken ? fallback.expiresAt : (primary.expiresAt ?? fallback.expiresAt)),
             idToken: useFallbackToken
                 ? (normalizedNonEmpty(fallback.idToken) ?? normalizedNonEmpty(primary.idToken))
                 : (normalizedNonEmpty(primary.idToken) ?? normalizedNonEmpty(fallback.idToken)),
-            cachedCodexUsage: primary.cachedCodexUsage ?? fallback.cachedCodexUsage
+            cachedCodexUsage: primary.cachedCodexUsage ?? fallback.cachedCodexUsage,
+            alternateAccounts: useFallbackToken ? [] : primary.alternateAccounts
         )
     }
 
@@ -2571,8 +2632,7 @@ final class TokenManager: @unchecked Sendable {
 
     private func openCodeMultiAuthPaths() -> [URL] {
         let fileManager = FileManager.default
-        let homeDir = fileManager.homeDirectoryForCurrentUser
-        let openCodeRoot = homeDir.appendingPathComponent(".opencode", isDirectory: true)
+        let openCodeRoot = homeDirectory.appendingPathComponent(".opencode", isDirectory: true)
 
         var paths: [URL] = [
             openCodeRoot.appendingPathComponent("auth").appendingPathComponent("openai.json"),
@@ -3892,6 +3952,40 @@ final class TokenManager: @unchecked Sendable {
     // MARK: - OpenAI Account Discovery
 
     /// Gets all OpenAI accounts (OpenCode auth + codex-lb + Codex native auth)
+    func makeOpenCodeOAuthAccount(_ oauth: OpenCodeAuth.OAuth, authSource: String) -> OpenAIAuthAccount {
+        let metadata = resolvedOpenAIAuthMetadata(from: oauth)
+        let fileExpiry = oauth.expires > 0 ? Date(timeIntervalSince1970: Double(oauth.expires) / 1000) : nil
+        let expiresAt = [fileExpiry, metadata.tokenExpiry].compactMap { $0 }.min()
+        return OpenAIAuthAccount(
+            accessToken: oauth.access,
+            accountId: metadata.accountId,
+            externalUsageAccountId: metadata.overrideAccountId != metadata.accountId ? metadata.overrideAccountId : nil,
+            email: metadata.email,
+            authSource: authSource,
+            sourceLabels: [openAISourceLabel(for: .opencodeAuth)],
+            source: .opencodeAuth,
+            credentialType: .oauthBearer,
+            expiresAt: expiresAt
+        )
+    }
+
+    func makeCodexOAuthAccount(_ tokens: CodexAuth.Tokens, authSource: String) -> OpenAIAuthAccount? {
+        guard let access = normalizedNonEmpty(tokens.accessToken) else { return nil }
+        let accessPayload = decodeOpenAIAccessTokenPayload(access)
+        let idPayload = decodeOpenAIIDTokenPayload(tokens.idToken)
+        return OpenAIAuthAccount(
+            accessToken: access,
+            accountId: normalizedNonEmpty(tokens.accountId) ?? normalizedNonEmpty(accessPayload?.auth?.chatGPTAccountId),
+            externalUsageAccountId: nil,
+            email: normalizedNonEmpty(idPayload?.email),
+            authSource: authSource,
+            sourceLabels: [openAISourceLabel(for: .codexAuth)],
+            source: .codexAuth,
+            credentialType: .oauthBearer,
+            expiresAt: accessPayload?.exp.map { Date(timeIntervalSince1970: $0) }
+        )
+    }
+
     func getOpenAIAccounts() -> [OpenAIAuthAccount] {
         var accounts: [OpenAIAuthAccount] = []
 
@@ -3910,23 +4004,8 @@ final class TokenManager: @unchecked Sendable {
             )
         }
 
-        if let auth = readOpenCodeAuth(),
-           let access = auth.openai?.access,
-           !access.isEmpty {
-            let authSource = openCodeAuthSourceLabel
-            let metadata = resolvedOpenAIAuthMetadata(from: auth.openai)
-            accounts.append(
-                OpenAIAuthAccount(
-                    accessToken: access,
-                    accountId: metadata.accountId,
-                    externalUsageAccountId: metadata.overrideAccountId != metadata.accountId ? metadata.overrideAccountId : nil,
-                    email: metadata.email,
-                    authSource: authSource,
-                    sourceLabels: [openAISourceLabel(for: .opencodeAuth)],
-                    source: .opencodeAuth,
-                    credentialType: .oauthBearer
-                )
-            )
+        if let oauth = readOpenCodeAuth()?.openai {
+            accounts.append(makeOpenCodeOAuthAccount(oauth, authSource: openCodeAuthSourceLabel))
         }
 
         if let auth = readOpenCodeAuth(),
@@ -3962,46 +4041,26 @@ final class TokenManager: @unchecked Sendable {
             accounts.append(contentsOf: codexLBAccounts)
         }
 
-        if let codexAuth = readCodexAuth(),
-           let access = codexAuth.tokens?.accessToken,
-           !access.isEmpty {
-            let homeDir = FileManager.default.homeDirectoryForCurrentUser
-            let authSource = homeDir
-                .appendingPathComponent(".codex")
-                .appendingPathComponent("auth.json")
-                .path
-            let idTokenPayload = decodeOpenAIIDTokenPayload(codexAuth.tokens?.idToken)
-            let codexEmail = normalizedNonEmpty(idTokenPayload?.email)
-            accounts.append(
-                OpenAIAuthAccount(
-                    accessToken: access,
-                    accountId: codexAuth.tokens?.accountId,
-                    externalUsageAccountId: nil,
-                    email: codexEmail,
-                    authSource: authSource,
-                    sourceLabels: [openAISourceLabel(for: .codexAuth)],
-                    source: .codexAuth,
-                    credentialType: .oauthBearer
-                )
-            )
+        let codexAuthSource = homeDirectory
+            .appendingPathComponent(".codex")
+            .appendingPathComponent("auth.json")
+            .path
+        if let tokens = readCodexAuth()?.tokens,
+           let account = makeCodexOAuthAccount(tokens, authSource: codexAuthSource) {
+            accounts.append(account)
         }
 
         if let codexAuth = readCodexAuth(),
            codexAuth.tokens?.accessToken?.isEmpty != false,
            let apiKey = codexAuth.openaiAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines),
            !apiKey.isEmpty {
-            let homeDir = FileManager.default.homeDirectoryForCurrentUser
-            let authSource = homeDir
-                .appendingPathComponent(".codex")
-                .appendingPathComponent("auth.json")
-                .path
             accounts.append(
                 OpenAIAuthAccount(
                     accessToken: apiKey,
                     accountId: nil,
                     externalUsageAccountId: nil,
                     email: nil,
-                    authSource: authSource,
+                    authSource: codexAuthSource,
                     sourceLabels: ["Codex (API Key)"],
                     source: .codexAuth,
                     credentialType: .apiKey

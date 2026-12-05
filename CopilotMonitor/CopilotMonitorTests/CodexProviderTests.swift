@@ -23,6 +23,135 @@ final class CodexProviderTests: XCTestCase {
         XCTAssertEqual(provider.type, .quotaBased)
     }
 
+    func testRetriesSameAccountWithCodexTokenAfterHTTP401() async throws {
+        let result = try await fetchNativeAccounts(statuses: [401, 200])
+        XCTAssertEqual(result.accounts?.count, 1)
+        XCTAssertEqual(result.details?.authSource, "codex-auth-fixture")
+        XCTAssertEqual(result.details?.dailyUsage, 25)
+        XCTAssertNotNil(result.details?.primaryReset)
+        XCTAssertEqual(CodexUsageURLProtocol.attempts.map(\.token), ["Bearer open-token", "Bearer native-token"])
+        XCTAssertEqual(CodexUsageURLProtocol.attempts.map(\.accountID), ["test-account", "test-account"])
+        XCTAssertTrue(CodexUsageURLProtocol.attempts.allSatisfy {
+            $0.url == "https://chatgpt.com/backend-api/wham/usage" && $0.method == "GET"
+        })
+    }
+
+    func testFetchFailureReportsSafeHTTPAndDecodingErrors() async throws {
+        let cases: [([Int], String)] = [
+            ([401, 401], "OpenCode: HTTP 401; Codex: HTTP 401"),
+            ([429], "OpenCode: HTTP 429"),
+            ([200], "OpenCode: Invalid usage response")
+        ]
+        for (statuses, reason) in cases {
+            do {
+                _ = try await fetchNativeAccounts(statuses: statuses, validResponse: false)
+                XCTFail("Expected usage fetch to fail")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, "Provider error: All Codex account fetches failed (\(reason))")
+            }
+            XCTAssertEqual(CodexUsageURLProtocol.attempts.count, statuses.count)
+        }
+    }
+
+    func testDoesNotRetryWhenBothNativeTokensHaveExpired() async throws {
+        let expired = Date(timeIntervalSinceNow: -3600)
+        try await assertNoOAuthRetry(status: 401, openCodeExpiry: expired, codexExpiry: expired)
+    }
+
+    func testDoesNotRetryWithExpiredCodexTokenAfterOpenCode401() async throws {
+        try await assertNoOAuthRetry(
+            status: 401,
+            openCodeExpiry: Date(timeIntervalSinceNow: 3600),
+            codexExpiry: Date(timeIntervalSinceNow: -3600)
+        )
+    }
+
+    func testDoesNotRetryOnForbiddenOrRateLimitedResponses() async throws {
+        let future = Date(timeIntervalSinceNow: 3600)
+        for status in [403, 429] {
+            try await assertNoOAuthRetry(status: status, openCodeExpiry: future, codexExpiry: future)
+        }
+    }
+
+    func testDoesNotRetryExternalEndpointAfter401() async throws {
+        let url = try XCTUnwrap(URL(string: "https://usage.example.invalid/api/codex/usage"))
+        let future = Date(timeIntervalSinceNow: 3600)
+        try await assertNoOAuthRetry(
+            status: 401,
+            openCodeExpiry: future,
+            codexExpiry: future,
+            mode: .external(usageURL: url)
+        )
+        XCTAssertEqual(CodexUsageURLProtocol.attempts.map(\.url), [url.absoluteString])
+    }
+
+    private func assertNoOAuthRetry(
+        status: Int,
+        openCodeExpiry: Date,
+        codexExpiry: Date,
+        mode: CodexEndpointMode = .directChatGPT
+    ) async throws {
+        do {
+            _ = try await fetchNativeAccounts(
+                statuses: [status],
+                openCodeExpiry: openCodeExpiry,
+                codexExpiry: codexExpiry,
+                mode: mode
+            )
+            XCTFail("Expected usage fetch to fail")
+        } catch {
+            XCTAssertEqual(
+                error.localizedDescription,
+                "Provider error: All Codex account fetches failed (OpenCode: HTTP \(status))"
+            )
+        }
+        XCTAssertEqual(CodexUsageURLProtocol.attempts.map(\.token), ["Bearer open-token"])
+    }
+
+    private func fetchNativeAccounts(
+        statuses: [Int],
+        validResponse: Bool = true,
+        openCodeExpiry: Date? = nil,
+        codexExpiry: Date? = nil,
+        mode: CodexEndpointMode = .directChatGPT
+    ) async throws -> ProviderResult {
+        CodexUsageURLProtocol.attempts = []
+        CodexUsageURLProtocol.statuses = statuses
+        CodexUsageURLProtocol.body = Data((validResponse ? """
+        {"plan_type":"plus","model_usage":[],"rate_limit":{"allowed":true,"primary_window":
+         {"used_percent":25,"limit_window_seconds":18000,"reset_after_seconds":60}}}
+        """ : "malformed response with synthetic-token and fixture@example.com").utf8)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CodexUsageURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let fixtures: [(source: OpenAIAuthSource, token: String, path: String, expiry: Date?)] = [
+            (.opencodeAuth, "open-token", "opencode-auth-fixture", openCodeExpiry),
+            (.codexAuth, "native-token", "codex-auth-fixture", codexExpiry)
+        ]
+        let accounts = fixtures.map { fixture in
+            OpenAIAuthAccount(
+                accessToken: fixture.token,
+                accountId: "test-account",
+                externalUsageAccountId: nil,
+                email: "fixture@example.com",
+                authSource: fixture.path,
+                sourceLabels: [],
+                source: fixture.source,
+                credentialType: .oauthBearer,
+                expiresAt: fixture.expiry
+            )
+        }
+        return try await CodexProvider(session: session).fetch(
+            accounts: TokenManager.shared.dedupeOpenAIAccounts(accounts),
+            endpointConfiguration: CodexEndpointConfiguration(
+                mode: mode,
+                source: "fixture",
+                usesOpenAIProviderBaseURL: false
+            )
+        )
+    }
+
     func testSelfServiceUsagePrefersAndDeduplicatesUpstreamLimits() throws {
         let json = #"""
         {
@@ -646,9 +775,7 @@ final class CodexProviderTests: XCTestCase {
             guard case ProviderError.decodingError(let message) = error else {
                 return XCTFail("Expected decodingError, got \(error)")
             }
-            XCTAssertTrue(message.contains("Missing rate-limit window"))
-            XCTAssertTrue(message.contains("user@example.com"))
-            XCTAssertTrue(message.contains("auth.json"))
+            XCTAssertEqual(message, "Missing rate-limit window")
         }
     }
 
@@ -697,4 +824,29 @@ final class CodexProviderTests: XCTestCase {
         let json = try JSONSerialization.jsonObject(with: data, options: [])
         return json
     }
+}
+
+private final class CodexUsageURLProtocol: URLProtocol {
+    static var attempts: [(token: String?, accountID: String?, url: String?, method: String?)] = []
+    static var statuses: [Int] = []
+    static var body = Data()
+
+    override static func canInit(with request: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let status = Self.statuses.dropFirst(Self.attempts.count).first ?? 500
+        Self.attempts.append((
+            request.value(forHTTPHeaderField: "Authorization"),
+            request.value(forHTTPHeaderField: "ChatGPT-Account-Id"),
+            request.url?.absoluteString,
+            request.httpMethod
+        ))
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
