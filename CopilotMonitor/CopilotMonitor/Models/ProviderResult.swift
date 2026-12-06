@@ -82,34 +82,17 @@ struct ProviderAccountResult {
     let accountId: String?
     let usage: ProviderUsage
     let details: DetailedUsage?
-    private let subscriptionIdOverride: String?
 
-    init(
-        accountIndex: Int,
-        accountId: String?,
-        usage: ProviderUsage,
-        details: DetailedUsage?,
-        subscriptionIdOverride: String? = nil
-    ) {
-        self.accountIndex = accountIndex
-        self.accountId = accountId
-        self.usage = usage
-        self.details = details
-        self.subscriptionIdOverride = subscriptionIdOverride
-    }
-
-    /// Stable identifier for subscription key derivation. Email survives identity
-    /// API failures. Providers can override it when workspaces share an email.
+    /// Stable identifier for subscription key derivation.
+    /// Prefers email over accountId because email is invariant across API
+    /// success/failure, while accountId (e.g. UUID) may only resolve when
+    /// the identity API responds successfully.
     var subscriptionId: String? {
-        if let subscriptionIdOverride { return subscriptionIdOverride }
-        if let email = Self.normalizedSubscriptionEmail(details?.email) { return email }
-        let trimmedAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmedAccountId?.isEmpty == false ? trimmedAccountId : nil
-    }
-
-    static func normalizedSubscriptionEmail(_ email: String?) -> String? {
-        let normalized = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized?.isEmpty == false ? normalized : nil
+        if let email = details?.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !email.isEmpty {
+            return email
+        }
+        return accountId
     }
 }
 

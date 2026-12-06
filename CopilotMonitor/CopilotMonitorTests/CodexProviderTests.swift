@@ -61,7 +61,7 @@ final class CodexProviderTests: XCTestCase {
         XCTAssertEqual(CodexUsageURLProtocol.attempts.map(\.accountID), ["workspace", "workspace"])
     }
 
-    func testIdenticalUsageKeepsSameEmailWorkspacesAndTheirSubscriptionKeysSeparate() async throws {
+    func testSameEmailWorkspacesStayVisibleButShareTheEmailSubscriptionKey() async throws {
         let accounts = TokenManager.shared.dedupeOpenAIAccounts([
             authFixture(.opencodeAuth, id: "personal"),
             authFixture(.codexAuth, id: "team")
@@ -72,14 +72,37 @@ final class CodexProviderTests: XCTestCase {
         XCTAssertEqual(workspaces.map(\.accountId), ["personal", "team"])
         XCTAssertEqual(workspaces.map { $0.details?.email }, ["fixture@example.com", "fixture@example.com"])
         XCTAssertEqual(workspaces.map { $0.details?.dailyUsage }, [25, 25])
-        XCTAssertEqual(workspaces.map { $0.details?.primaryReset }, [
-            Date(timeIntervalSince1970: 1_900_000_000), Date(timeIntervalSince1970: 1_900_000_000)
-        ])
-        XCTAssertEqual(Set(workspaces.map(subscriptionKey(for:))).count, 2)
+        XCTAssertEqual(workspaces.map(\.subscriptionId), ["fixture@example.com", "fixture@example.com"])
+        // A shared key is counted once, so one plan cannot be added twice.
+        XCTAssertEqual(Set(workspaces.map(subscriptionKey(for:))).count, 1)
+    }
 
-        let partial = try await fetchAccounts(accounts, statuses: [403, 200])
-        let remaining = try XCTUnwrap(partial.accounts?.first)
-        XCTAssertEqual(subscriptionKey(for: remaining), workspaces.last.map(subscriptionKey(for:)))
+    func testSubscriptionKeyIsStableWhenWorkspacesAreAddedRemovedOrFail() async throws {
+        let single = try await fetchAccounts([authFixture(.opencodeAuth, id: "personal")], statuses: [200])
+        let both = try await fetchAccounts(
+            TokenManager.shared.dedupeOpenAIAccounts([
+                authFixture(.opencodeAuth, id: "personal"),
+                authFixture(.codexAuth, id: "team")
+            ]),
+            statuses: [200, 200]
+        )
+        let partial = try await fetchAccounts(
+            TokenManager.shared.dedupeOpenAIAccounts([
+                authFixture(.opencodeAuth, id: "personal"),
+                authFixture(.codexAuth, id: "team")
+            ]),
+            statuses: [403, 200]
+        )
+        let original = SubscriptionSettingsManager.shared.subscriptionKey(for: .codex, accountId: "fixture@example.com")
+
+        XCTAssertEqual(single.accounts.map { $0.map(subscriptionKey(for:)) }, [original])
+        XCTAssertEqual(both.accounts.map { $0.map(subscriptionKey(for:)) }, [original, original])
+        XCTAssertEqual(partial.accounts.map { $0.map(subscriptionKey(for:)) }, [original])
+    }
+
+    func testSubscriptionKeyFallsBackToAccountIDWithoutEmail() async throws {
+        let result = try await fetchAccounts([authFixture(.codexAuth, id: "workspace", email: nil)], statuses: [200])
+        XCTAssertEqual(result.accounts?.first?.subscriptionId, "workspace")
     }
 
     func testDiscoveryKeepsDistinctMultiAuthWorkspacesWithSameEmail() {
@@ -163,6 +186,100 @@ final class CodexProviderTests: XCTestCase {
         XCTAssertEqual(result.accounts?.first?.subscriptionId, "workspace")
     }
 
+    func testRawAccountIDCollisionKeepsDistinctWorkspaces() {
+        let multiAuth = authFixture(.openCodeMultiAuth, id: "shared-id", token: syntheticAccessToken(accountId: "team"))
+        let codexLB = authFixture(.codexLB, id: "shared-id", externalUsageAccountId: "team")
+        let pluginWithoutClaim = authFixture(.openCodeMultiAuth, id: "shared-id", token: "opaque-multi-token")
+
+        for other in [multiAuth, codexLB] {
+            let accounts = TokenManager.shared.dedupeOpenAIAccounts([authFixture(.codexAuth, id: "shared-id"), other])
+            XCTAssertEqual(accounts.count, 2, "\(other.source)")
+            XCTAssertEqual(Set(accounts.compactMap { TokenManager.shared.openAIWorkspaceId(for: $0) }), ["shared-id", "team"])
+        }
+
+        // A source that cannot name its workspace keeps merging on a matching raw ID.
+        let merged = TokenManager.shared.dedupeOpenAIAccounts([authFixture(.codexAuth, id: "shared-id"), pluginWithoutClaim])
+        XCTAssertEqual(merged.count, 1)
+        XCTAssertEqual(TokenManager.shared.openAIWorkspaceId(for: merged[0]), "shared-id")
+    }
+
+    func testDiscoveryMergesDifferentRawIDsThatNameTheSameWorkspace() {
+        let accounts = TokenManager.shared.dedupeOpenAIAccounts([
+            authFixture(.codexAuth, id: "workspace", email: nil),
+            authFixture(.codexLB, id: "lb-row", email: nil, externalUsageAccountId: "workspace"),
+            authFixture(.openCodeMultiAuth, id: "plugin-local-id", email: nil, token: syntheticAccessToken(accountId: "workspace"))
+        ])
+        XCTAssertEqual(accounts.count, 1)
+        XCTAssertEqual(accounts.first?.accountId, "workspace")
+    }
+
+    func testWorkspaceIdentitySurvivesAnUnknownMiddleAccountInAnyOrder() {
+        let personal = authFixture(.codexAuth, id: "personal")
+        let team = authFixture(.opencodeAuth, id: "team")
+        let unknown = authFixture(.codexLB, id: "lb-row")
+        let orders = [[personal, team, unknown], [unknown, personal, team], [personal, unknown, team], [team, unknown, personal]]
+
+        for order in orders {
+            let accounts = TokenManager.shared.dedupeOpenAIAccounts(order)
+            let workspaces = accounts.compactMap { TokenManager.shared.openAIWorkspaceId(for: $0) }
+            XCTAssertEqual(Set(workspaces), ["personal", "team"], "workspaces must never be bridged by the unknown account")
+            XCTAssertEqual(workspaces.count, Set(workspaces).count)
+            XCTAssertEqual(accounts.filter { TokenManager.shared.openAIWorkspaceId(for: $0) == "personal" }.count, 1)
+            XCTAssertEqual(accounts.filter { TokenManager.shared.openAIWorkspaceId(for: $0) == "team" }.count, 1)
+        }
+    }
+
+    func testThreeSourcesMergeByWorkspaceInAnyInputOrder() {
+        let sources = [
+            authFixture(.codexAuth, id: "shared-id"),
+            authFixture(.openCodeMultiAuth, id: "shared-id", token: syntheticAccessToken(accountId: "team")),
+            authFixture(.codexLB, id: "shared-id", externalUsageAccountId: "team"),
+            authFixture(.opencodeAuth, id: "shared-id")
+        ]
+        let permutations = [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1], [1, 2, 3, 0]]
+
+        for permutation in permutations {
+            let accounts = TokenManager.shared.dedupeOpenAIAccounts(permutation.map { sources[$0] })
+            let byWorkspace = Dictionary(grouping: accounts) { TokenManager.shared.openAIWorkspaceId(for: $0) }
+            XCTAssertEqual(Set(byWorkspace.keys.compactMap { $0 }), ["shared-id", "team"], "\(permutation)")
+            XCTAssertEqual(byWorkspace["shared-id"]?.count, 1, "\(permutation)")
+            XCTAssertEqual(byWorkspace["team"]?.count, 1, "\(permutation)")
+            XCTAssertEqual(byWorkspace["shared-id"]?.first?.sourceLabels.count, 2, "\(permutation)")
+        }
+    }
+
+    func testMergedAccountKeepsItsWorkspaceWhenAnUnknownSourceWinsPriority() {
+        let accounts = TokenManager.shared.dedupeOpenAIAccounts([
+            authFixture(.opencodeAuth, id: "personal", credentialType: .apiKey),
+            authFixture(.codexAuth, id: "personal"),
+            authFixture(.openCodeMultiAuth, id: "team")
+        ])
+        let workspaces = accounts.compactMap { TokenManager.shared.openAIWorkspaceId(for: $0) }
+        XCTAssertEqual(Set(workspaces), ["personal", "team"])
+        XCTAssertEqual(workspaces.count, 2)
+    }
+
+    func testProviderKeepsRawIDCollisionWorkspacesSeparate() async throws {
+        let accounts = [
+            authFixture(.codexAuth, id: "shared-id"),
+            authFixture(.codexLB, id: "shared-id", externalUsageAccountId: "team")
+        ]
+        let result = try await fetchAccounts(accounts, statuses: [200, 200])
+
+        XCTAssertEqual(result.accounts?.count, 2)
+    }
+
+    func testProviderMergesTheSameWorkspaceAcrossDifferentRawIDs() async throws {
+        let accounts = [
+            authFixture(.codexAuth, id: "workspace", email: nil),
+            authFixture(.codexLB, id: "lb-row", email: nil, externalUsageAccountId: "workspace")
+        ]
+        let result = try await fetchAccounts(accounts, statuses: [200, 200], usedPercent: [25, 60])
+
+        XCTAssertEqual(result.accounts?.count, 1)
+        XCTAssertEqual(result.accounts?.first?.accountId, "workspace")
+    }
+
     private func syntheticAccessToken(accountId: String) -> String {
         func encode(_ json: String) -> String {
             Data(json.utf8).base64EncodedString()
@@ -185,7 +302,8 @@ final class CodexProviderTests: XCTestCase {
         expiry: Date? = nil,
         refreshToken: String? = nil,
         token: String? = nil,
-        externalUsageAccountId: String? = nil
+        externalUsageAccountId: String? = nil,
+        credentialType: OpenAICredentialType = .oauthBearer
     ) -> OpenAIAuthAccount {
         let fixture: (token: String, path: String, label: String)
         switch source {
@@ -204,7 +322,7 @@ final class CodexProviderTests: XCTestCase {
             authSource: fixture.path,
             sourceLabels: [fixture.label],
             source: source,
-            credentialType: .oauthBearer,
+            credentialType: credentialType,
             refreshToken: refreshToken,
             expiresAt: expiry
         )

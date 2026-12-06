@@ -374,7 +374,8 @@ final class CodexProvider: ProviderProtocol {
 
         let merged = CandidateDedupe.merge(
             candidates,
-            accountId: { $0.accountId },
+            // Real ChatGPT workspace IDs decide identity. Raw IDs only count when a source cannot name one.
+            accountId: { $0.workspaceId ?? knownAccountId($0.accountId) },
             isSameUsage: isSameUsage,
             priority: { sourcePriority($0.source) },
             mergeCandidates: mergeCandidates
@@ -383,25 +384,12 @@ final class CodexProvider: ProviderProtocol {
             sourcePriority(lhs.source) > sourcePriority(rhs.source)
         }
 
-        // Include accounts that failed this refresh so a visible workspace keeps its subscription key.
-        var workspaceIdsByEmail: [String: Set<String>] = [:]
-        let identities = accounts.map { (TokenManager.shared.openAIWorkspaceId(for: $0), $0.email) }
-            + sorted.map { ($0.workspaceId, $0.details.email) }
-        for (workspaceId, email) in identities {
-            if let workspaceId, let email = ProviderAccountResult.normalizedSubscriptionEmail(email) {
-                workspaceIdsByEmail[email, default: []].insert(workspaceId)
-            }
-        }
-
         let accountResults: [ProviderAccountResult] = sorted.enumerated().map { index, candidate in
-            let email = ProviderAccountResult.normalizedSubscriptionEmail(candidate.details.email)
-            let sharesEmail = (email.flatMap { workspaceIdsByEmail[$0]?.count } ?? 0) > 1
-            return ProviderAccountResult(
+            ProviderAccountResult(
                 accountIndex: index,
                 accountId: candidate.accountId,
                 usage: candidate.usage,
-                details: candidate.details,
-                subscriptionIdOverride: sharesEmail ? (candidate.workspaceId ?? knownAccountId(candidate.accountId)) : nil
+                details: candidate.details
             )
         }
 

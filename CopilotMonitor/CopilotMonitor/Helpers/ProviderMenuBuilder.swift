@@ -66,11 +66,10 @@ extension StatusBarController {
         _ details: DetailedUsage,
         identifier: ProviderIdentifier,
         accountId: String? = nil,
-        subscriptionId: String? = nil,
         balanceInfos: [ProviderBalanceInfo]?
     ) -> NSMenu {
         let submenu = NSMenu()
-        let subscriptionAccountId = subscriptionId ?? resolvedSubscriptionAccountId(details: details, fallback: accountId)
+        let subscriptionAccountId = resolvedSubscriptionAccountId(details: details, fallback: accountId)
 
         switch identifier {
         case .deepSeek:

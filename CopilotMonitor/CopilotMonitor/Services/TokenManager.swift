@@ -432,6 +432,10 @@ struct OpenAIAuthAccount {
     let idToken: String?
     let cachedCodexUsage: CodexCachedUsageSnapshot?
     let alternateAccounts: [OpenAIAuthAccount]
+    /// ChatGPT workspace resolved while merging accounts. Only meaningful when `hasResolvedWorkspace`
+    /// is set, so a merged account keeps the identity of every source that was folded into it.
+    var workspaceId: String?
+    var hasResolvedWorkspace = false
 
     init(
         accessToken: String,
@@ -2217,82 +2221,87 @@ final class TokenManager: @unchecked Sendable {
             }
         }
 
-        var accountsByKey: [String: OpenAIAuthAccount] = [:]
-        var keyOrder: [String] = []
+        // A group is one real account. Its workspace ID is tracked explicitly so a merge that is
+        // won by a source without a comparable ID cannot make the group look compatible with others.
+        struct Group {
+            var account: OpenAIAuthAccount
+            var workspaceId: String?
+            var order: Int
+        }
 
-        for account in accounts {
-            let normalizedAccountId = normalizedNonEmpty(account.accountId)
-            let normalizedEmail = normalizedNonEmpty(account.email)?.lowercased()
+        func combine(_ lhs: Group, _ rhs: Group) -> Group {
+            let (first, second) = lhs.order <= rhs.order ? (lhs, rhs) : (rhs, lhs)
+            let (primary, fallback) = priority(for: second.account.source) > priority(for: first.account.source)
+                ? (second, first) : (first, second)
+            var merged = mergeOpenAIAccount(primary: primary.account, fallback: fallback.account, endpointMode: endpointMode)
+            let workspaceId = first.workspaceId ?? second.workspaceId
+            merged.workspaceId = workspaceId
+            merged.hasResolvedWorkspace = true
+            return Group(account: merged, workspaceId: workspaceId, order: first.order)
+        }
+
+        // Pass 1: same real workspace. Sources that only know a local ID fall back to that ID.
+        var groups: [Group] = []
+        var groupIndexByKey: [String: Int] = [:]
+        for (order, account) in accounts.enumerated() {
+            let workspaceId = openAIWorkspaceId(for: account)
             let dedupeKey: String
-            if let normalizedAccountId, !normalizedAccountId.isEmpty {
-                dedupeKey = "id:\(normalizedAccountId)"
-            } else if let normalizedEmail, !normalizedEmail.isEmpty {
-                dedupeKey = "email:\(normalizedEmail)"
+            if let workspaceId {
+                dedupeKey = "id:\(workspaceId)"
+            } else if let accountId = normalizedNonEmpty(account.accountId) {
+                dedupeKey = "id:\(accountId)"
+            } else if let email = normalizedNonEmpty(account.email)?.lowercased() {
+                dedupeKey = "email:\(email)"
             } else {
                 dedupeKey = "token:\(account.accessToken)"
             }
 
-            if let existing = accountsByKey[dedupeKey] {
-                let accountPriority = priority(for: account.source)
-                let existingPriority = priority(for: existing.source)
-                if accountPriority > existingPriority {
-                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: account, fallback: existing, endpointMode: endpointMode)
-                } else if existingPriority > accountPriority {
-                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: existing, fallback: account, endpointMode: endpointMode)
-                } else {
-                    accountsByKey[dedupeKey] = mergeOpenAIAccount(primary: existing, fallback: account, endpointMode: endpointMode)
-                }
+            let group = Group(account: account, workspaceId: workspaceId, order: order)
+            if let index = groupIndexByKey[dedupeKey] {
+                groups[index] = combine(groups[index], group)
+            } else {
+                groupIndexByKey[dedupeKey] = groups.count
+                groups.append(group)
+            }
+        }
+
+        // Pass 2: same email. Groups that name a workspace go first, so the result does not depend
+        // on input order. A group without a comparable workspace joins only when exactly one
+        // workspace shares its email; otherwise it stays separate instead of picking one.
+        var results: [Group] = []
+        var indicesByEmail: [String: [Int]] = [:]
+        for group in groups.filter({ $0.workspaceId != nil }) + groups.filter({ $0.workspaceId == nil }) {
+            guard let email = normalizedNonEmpty(group.account.email)?.lowercased() else {
+                results.append(group)
                 continue
             }
 
-            keyOrder.append(dedupeKey)
-            accountsByKey[dedupeKey] = account
-        }
-
-        let primaryDeduped = keyOrder.compactMap { accountsByKey[$0] }
-
-        // Bridge matching emails when either source lacks a comparable workspace ID.
-        func workspaceId(for account: OpenAIAuthAccount) -> String? {
-            openAIWorkspaceId(for: account)
-        }
-        var emailIndexMap: [String: [Int]] = [:]
-        var mergedResults: [OpenAIAuthAccount] = []
-
-        for account in primaryDeduped {
-            guard let normalizedEmail = normalizedNonEmpty(account.email)?.lowercased(),
-                  !normalizedEmail.isEmpty else {
-                mergedResults.append(account)
-                continue
+            let indices = indicesByEmail[email, default: []]
+            let target: Int?
+            if let workspaceId = group.workspaceId {
+                target = indices.first { results[$0].workspaceId == workspaceId }
+            } else if let unnamed = indices.first(where: { results[$0].workspaceId == nil }) {
+                target = unnamed
+            } else {
+                target = indices.count == 1 ? indices[0] : nil
             }
 
-            if let existingIndex = emailIndexMap[normalizedEmail]?.first(where: { index in
-                let existing = mergedResults[index]
-                guard let existingID = workspaceId(for: existing),
-                      let accountID = workspaceId(for: account) else { return true }
-                return existingID == accountID
-            }) {
-                let existing = mergedResults[existingIndex]
-                let accountPriority = priority(for: account.source)
-                let existingPriority = priority(for: existing.source)
-                if accountPriority > existingPriority {
-                    mergedResults[existingIndex] = mergeOpenAIAccount(primary: account, fallback: existing, endpointMode: endpointMode)
-                } else {
-                    mergedResults[existingIndex] = mergeOpenAIAccount(primary: existing, fallback: account, endpointMode: endpointMode)
-                }
-                continue
+            if let target {
+                results[target] = combine(results[target], group)
+            } else {
+                indicesByEmail[email, default: []].append(results.count)
+                results.append(group)
             }
-
-            emailIndexMap[normalizedEmail, default: []].append(mergedResults.count)
-            mergedResults.append(account)
         }
 
-        return mergedResults
+        return results.sorted { $0.order < $1.order }.map(\.account)
     }
 
     /// ChatGPT workspace ID that is comparable across auth sources, or nil when a source only
     /// knows a local ID. codex-lb rows use a database-local ID, and plugin stores may fall back
     /// to their own account IDs, so those sources only count when the ChatGPT ID is explicit.
     func openAIWorkspaceId(for account: OpenAIAuthAccount) -> String? {
+        if account.hasResolvedWorkspace { return normalizedNonEmpty(account.workspaceId) }
         switch account.source {
         case .opencodeAuth, .codexAuth:
             return account.credentialType == .oauthBearer ? normalizedNonEmpty(account.accountId) : nil
