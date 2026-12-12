@@ -6,6 +6,11 @@ private let logger = Logger(subsystem: "com.opencodeproviders", category: "Codex
 final class CodexProvider: ProviderProtocol {
     let identifier: ProviderIdentifier = .codex
     let type: ProviderType = .quotaBased
+    private let session: URLSession
+
+    init(session: URLSession = .shared) {
+        self.session = session
+    }
 
     struct DecodedUsagePayload {
         let usage: ProviderUsage
@@ -331,31 +336,46 @@ final class CodexProvider: ProviderProtocol {
     }
 
     func fetch() async throws -> ProviderResult {
-        let accounts = TokenManager.shared.getOpenAIAccounts()
+        let tokenManager = TokenManager.shared
+        let endpointConfiguration = tokenManager.getCodexEndpointConfiguration()
+        return try await fetch(
+            accounts: tokenManager.getOpenAIAccounts(endpointMode: endpointConfiguration.mode),
+            endpointConfiguration: endpointConfiguration
+        )
+    }
 
+    func fetch(accounts: [OpenAIAuthAccount], endpointConfiguration: CodexEndpointConfiguration) async throws -> ProviderResult {
         guard !accounts.isEmpty else {
             logger.error("No OpenAI accounts found for Codex")
             throw ProviderError.authenticationFailed("No OpenAI accounts configured")
         }
 
         var candidates: [CodexAccountCandidate] = []
+        var failures: [String] = []
         for account in accounts {
             do {
-                let candidate = try await fetchUsageForAccount(account)
+                let candidate = try await fetchUsageForAccount(account, endpointConfiguration: endpointConfiguration)
                 candidates.append(candidate)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                logger.warning("Codex account fetch failed (\(account.authSource)): \(error.localizedDescription)")
+                try Task.checkCancellation()
+                let failure = (error as? AlternateAccountFailure)?.summary ?? failureDescription(for: account, error: error)
+                failures.append(failure)
+                logger.warning("Codex account fetch failed: \(failure, privacy: .public)")
             }
         }
 
         guard !candidates.isEmpty else {
             logger.error("Failed to fetch Codex usage for any account")
-            throw ProviderError.providerError("All Codex account fetches failed")
+            let summary = mergeSourceLabels(failures, []).joined(separator: "; ")
+            throw ProviderError.providerError("All Codex account fetches failed (\(summary))")
         }
 
         let merged = CandidateDedupe.merge(
             candidates,
-            accountId: { $0.accountId },
+            // Real ChatGPT workspace IDs decide identity. Raw IDs only count when a source cannot name one.
+            accountId: { $0.workspaceId ?? knownAccountId($0.accountId) },
             isSameUsage: isSameUsage,
             priority: { sourcePriority($0.source) },
             mergeCandidates: mergeCandidates
@@ -385,6 +405,8 @@ final class CodexProvider: ProviderProtocol {
 
     private struct CodexAccountCandidate {
         let accountId: String?
+        /// Comparable ChatGPT workspace ID; nil when the source only has a local ID.
+        let workspaceId: String?
         let usage: ProviderUsage
         let details: DetailedUsage
         let sourceLabels: [String]
@@ -453,7 +475,8 @@ final class CodexProvider: ProviderProtocol {
         }
 
         return CodexAccountCandidate(
-            accountId: primary.accountId,
+            accountId: primary.accountId ?? secondary.accountId,
+            workspaceId: primary.workspaceId ?? secondary.workspaceId,
             usage: primary.usage,
             details: mergedDetails,
             sourceLabels: mergedLabels,
@@ -461,12 +484,36 @@ final class CodexProvider: ProviderProtocol {
         )
     }
 
-    private func fetchUsageForAccount(_ account: OpenAIAuthAccount) async throws -> CodexAccountCandidate {
+    private struct HTTPFailure: Error {
+        let status: Int
+    }
+
+    private struct AlternateAccountFailure: Error {
+        let summary: String
+    }
+
+    private func failureDescription(for account: OpenAIAuthAccount, error: Error) -> String {
+        let reason: String
+        switch error {
+        case let failure as HTTPFailure: reason = "HTTP \(failure.status)"
+        case let error as URLError: reason = error.code == .timedOut ? "Request timed out" : "Network error (\(error.code.rawValue))"
+        case ProviderError.decodingError: reason = "Invalid usage response"
+        case ProviderError.authenticationFailed: reason = "Authentication unavailable"
+        case ProviderError.networkError: reason = "Invalid HTTP response"
+        default: reason = "Usage request failed"
+        }
+        return "\(sourceLabel(account.source)): \(reason)"
+    }
+
+    private func fetchUsageForAccount(
+        _ account: OpenAIAuthAccount,
+        endpointConfiguration: CodexEndpointConfiguration
+    ) async throws -> CodexAccountCandidate {
         // Always fetch fresh; never trust plugin caches (they go stale when OpenAI changes windows).
         // Cache-only sources (e.g. opencode-anthropic-auth) carry an empty token and must throw
         // so the dedupe pipeline keeps only sources that can actually fetch.
         guard !account.accessToken.isEmpty else {
-            throw ProviderError.authenticationFailed("Cache-only Codex source has no access token (\(account.authSource))")
+            throw ProviderError.authenticationFailed("Cache-only Codex source has no access token")
         }
 
         var account = account
@@ -478,27 +525,53 @@ final class CodexProvider: ProviderProtocol {
                 didRefresh = true
                 logger.info("Codex retry will use refreshed OpenAI multi-auth token")
             } catch {
-                logger.warning("OpenAI multi-auth token refresh before Codex request failed: \(error.localizedDescription)")
+                logger.warning("OpenAI multi-auth token refresh before Codex request failed")
             }
         }
 
         do {
-            return try await fetchUsageForResolvedAccount(account)
+            return try await fetchUsageForResolvedAccount(account, endpointConfiguration: endpointConfiguration)
         } catch {
+            if (error as? HTTPFailure)?.status == 401,
+               endpointConfiguration.mode == .directChatGPT,
+               account.credentialType == .oauthBearer,
+               let accountID = account.accountId, !accountID.isEmpty,
+               let alternate = account.alternateAccounts.first(where: {
+                   $0.accountId == accountID && $0.credentialType == .oauthBearer && !$0.accessToken.isEmpty
+                       && ($0.expiresAt.map { $0 > Date() } ?? true)
+               }) {
+                try Task.checkCancellation()
+                logger.info("Retrying Codex usage with another local OAuth source after HTTP 401")
+                do {
+                    return try await fetchUsageForResolvedAccount(
+                        alternate,
+                        endpointConfiguration: endpointConfiguration,
+                        mergedIdentity: account
+                    )
+                } catch let alternateError {
+                    throw AlternateAccountFailure(summary: [
+                        failureDescription(for: account, error: error),
+                        failureDescription(for: alternate, error: alternateError)
+                    ].joined(separator: "; "))
+                }
+            }
             guard !didRefresh,
-                  isUnauthorizedError(error),
+                  (error as? HTTPFailure)?.status == 401,
                   TokenManager.shared.canRefreshOpenAIMultiAuthAccount(account) else {
                 throw error
             }
 
             logger.info("Codex API returned 401 for OpenAI multi-auth account; refreshing token and retrying once")
             let refreshedAccount = try await TokenManager.shared.refreshOpenAIMultiAuthAccount(account)
-            return try await fetchUsageForResolvedAccount(refreshedAccount)
+            return try await fetchUsageForResolvedAccount(refreshedAccount, endpointConfiguration: endpointConfiguration)
         }
     }
 
-    private func fetchUsageForResolvedAccount(_ account: OpenAIAuthAccount) async throws -> CodexAccountCandidate {
-        let endpointConfiguration = TokenManager.shared.getCodexEndpointConfiguration()
+    private func fetchUsageForResolvedAccount(
+        _ account: OpenAIAuthAccount,
+        endpointConfiguration: CodexEndpointConfiguration,
+        mergedIdentity: OpenAIAuthAccount? = nil
+    ) async throws -> CodexAccountCandidate {
         let url = try codexUsageURL(for: endpointConfiguration, account: account)
 
         var request = URLRequest(url: url)
@@ -510,11 +583,11 @@ final class CodexProvider: ProviderProtocol {
             request.setValue(accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
         } else if !usesSelfServiceEndpoint {
             logger.warning(
-                "Codex account ID missing for \(account.authSource, privacy: .public) using endpoint source \(endpointConfiguration.source, privacy: .public); sending request without account header"
+                "Codex account ID missing for \(self.sourceLabel(account.source), privacy: .public); sending request without account header"
             )
         }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             logger.error("Invalid response type from Codex API")
@@ -523,7 +596,7 @@ final class CodexProvider: ProviderProtocol {
 
         guard httpResponse.statusCode == 200 else {
             logger.error("Codex API request failed with status code: \(httpResponse.statusCode)")
-            throw ProviderError.networkError("HTTP \(httpResponse.statusCode)")
+            throw HTTPFailure(status: httpResponse.statusCode)
         }
 
         let decodedPayload = try decodeUsagePayload(
@@ -531,20 +604,24 @@ final class CodexProvider: ProviderProtocol {
             account: account,
             endpointConfiguration: endpointConfiguration
         )
+        logger.info("Codex usage decoded after HTTP 200 using \(self.sourceLabel(account.source), privacy: .public)")
+
+        var details = decodedPayload.details
+        var sourceLabels = account.sourceLabels.isEmpty ? [sourceLabel(account.source)] : account.sourceLabels
+        if let mergedIdentity {
+            // The credential owns the request and auth source. The merged account owns the displayed identity.
+            details.email = mergedIdentity.email ?? details.email
+            sourceLabels = mergeSourceLabels(mergedIdentity.sourceLabels, sourceLabels)
+            details.authUsageSummary = sourceSummary(sourceLabels, fallback: sourceLabel(account.source))
+        }
         return CodexAccountCandidate(
-            accountId: account.accountId,
+            accountId: knownAccountId(mergedIdentity?.accountId ?? account.accountId),
+            workspaceId: TokenManager.shared.openAIWorkspaceId(for: mergedIdentity ?? account),
             usage: decodedPayload.usage,
-            details: decodedPayload.details,
-            sourceLabels: account.sourceLabels.isEmpty ? [sourceLabel(account.source)] : account.sourceLabels,
+            details: details,
+            sourceLabels: sourceLabels,
             source: account.source
         )
-    }
-
-    private func isUnauthorizedError(_ error: Error) -> Bool {
-        guard case ProviderError.networkError(let message) = error else {
-            return false
-        }
-        return message.contains("HTTP 401")
     }
 
     private func buildCachedUsageCandidate(
@@ -588,6 +665,7 @@ final class CodexProvider: ProviderProtocol {
 
         return CodexAccountCandidate(
             accountId: account.accountId,
+            workspaceId: TokenManager.shared.openAIWorkspaceId(for: account),
             usage: ProviderUsage.quotaBased(remaining: remaining, entitlement: 100, overagePermitted: false),
             details: details,
             sourceLabels: sourceLabels,
@@ -610,21 +688,11 @@ final class CodexProvider: ProviderProtocol {
 
             let response = try decoder.decode(CodexResponse.self, from: data)
             return try buildStandardPayload(response: response, account: account)
+        } catch let error as ProviderError {
+            throw error
         } catch {
-            logger.error("Failed to decode Codex API response: \(error.localizedDescription)")
-            if let jsonString = String(data: data, encoding: .utf8) {
-                logger.error("Codex raw response: \(jsonString.prefix(1000))")
-                let debugMsg = "[Codex] Raw response: \(jsonString)\n"
-                if let debugData = debugMsg.data(using: .utf8) {
-                    let path = "/tmp/provider_debug.log"
-                    if let handle = FileHandle(forWritingAtPath: path) {
-                        handle.seekToEndOfFile()
-                        handle.write(debugData)
-                        handle.closeFile()
-                    }
-                }
-            }
-            throw ProviderError.decodingError(error.localizedDescription)
+            logger.error("Failed to decode Codex usage response")
+            throw ProviderError.decodingError("Invalid Codex usage response")
         }
     }
 
@@ -698,7 +766,16 @@ final class CodexProvider: ProviderProtocol {
         return false
     }
 
+    private func knownAccountId(_ accountId: String?) -> String? {
+        let normalized = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized?.isEmpty == false ? normalized : nil
+    }
+
     private func isSameUsage(_ lhs: CodexAccountCandidate, _ rhs: CodexAccountCandidate) -> Bool {
+        if let lhsId = lhs.workspaceId, let rhsId = rhs.workspaceId, lhsId != rhsId {
+            return false
+        }
+
         let primaryMatch = sameUsageValue(lhs.details.dailyUsage, rhs.details.dailyUsage)
         let secondaryMatch = sameUsageValue(lhs.details.secondaryUsage, rhs.details.secondaryUsage)
         let primaryResetMatch = sameDate(lhs.details.primaryReset, rhs.details.primaryReset)
@@ -737,10 +814,7 @@ final class CodexProvider: ProviderProtocol {
 
     private func buildStandardPayload(response codexResponse: CodexResponse, account: OpenAIAuthAccount) throws -> DecodedUsagePayload {
         guard let baseWindows = codexResponse.rate_limit.resolvedWindows(excludingSpark: true) else {
-            let accountLabel = account.email ?? account.accountId ?? "unknown account"
-            let message = "Missing rate-limit window for \(accountLabel) from \(account.authSource)"
-            logger.error("\(message)")
-            throw ProviderError.decodingError(message)
+            throw ProviderError.decodingError("Missing rate-limit window")
         }
 
         let primaryWindow = baseWindows.shortWindow
@@ -822,7 +896,6 @@ final class CodexProvider: ProviderProtocol {
         logger.debug(
             """
             Codex usage fetched (\(authUsageSummary)): \
-            email=\(account.email ?? "unknown"), \
             base_short=\(primaryUsedPercent)%(\(baseWindows.shortKey)), \
             base_long=\(secondarySummary)(\(baseWindows.longKey ?? "none")), \
             base_source=\(baseWindows.source), \
@@ -880,7 +953,6 @@ final class CodexProvider: ProviderProtocol {
         logger.debug(
             """
             Codex self-service usage fetched (\(authUsageSummary)): \
-            email=\(account.email ?? "unknown"), \
             base_primary=\(primary.map { String(format: "%.1f%%(%@)", $0.usagePercent, $0.label) } ?? "none"), \
             base_secondary=\(secondary.map { String(format: "%.1f%%(%@)", $0.usagePercent, $0.label) } ?? "none"), \
             spark_primary=\(sparkPrimary.map { String(format: "%.1f%%(%@)", $0.usagePercent, $0.label) } ?? "none"), \

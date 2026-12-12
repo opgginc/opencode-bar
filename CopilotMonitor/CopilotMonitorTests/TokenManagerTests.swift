@@ -174,6 +174,119 @@ final class TokenManagerTests: XCTestCase {
         return "\(encode(header)).\(encode(payload)).signature"
     }
 
+    func testGetOpenAIAccountsDiscoversOpenCodeAndCodexNativeFiles() throws {
+        try verifyOpenAIFileDiscovery(includeMultiAuth: false)
+    }
+
+    func testGetOpenAIAccountsPreservesMetadataWhenMergingThreeSources() throws {
+        try verifyOpenAIFileDiscovery(includeMultiAuth: true)
+    }
+
+    private func verifyOpenAIFileDiscovery(includeMultiAuth: Bool) throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        func writeFixture(_ relativePath: String, _ contents: String) throws -> URL {
+            let path = home.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: path)
+            return path
+        }
+
+        let now = Int(Date().timeIntervalSince1970)
+        let openCodeToken = makeTestJWT(payload: """
+        {"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}}
+        """)
+        let codexToken = makeTestJWT(payload: """
+        {"exp":\(now + 3600),"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}}
+        """)
+        let openCodePath = try writeFixture(".local/share/opencode/auth.json", """
+        {"openai":{"type":"oauth","access":"\(openCodeToken)","accountId":"external-override","expires":\((now - 600) * 1000)}}
+        """)
+        let codexPath = try writeFixture(".codex/auth.json", """
+        {"tokens":{"access_token":"\(codexToken)","account_id":"test-account"}}
+        """)
+        if includeMultiAuth {
+            _ = try writeFixture(".opencode/openai-codex-accounts.json", """
+            {"accounts":[{"accountId":"test-account","accessToken":"fixture-multi-token","refreshToken":"fixture-multi-refresh",
+            "expiresAt":\((now + 3600) * 1000)}]}
+            """)
+        }
+
+        let manager = TokenManager(homeDirectory: home, environment: [:])
+        let accounts = manager.getOpenAIAccounts()
+        XCTAssertEqual(accounts.count, 1)
+        let account = try XCTUnwrap(accounts.first)
+        XCTAssertEqual(account.accountId, "test-account")
+        XCTAssertEqual(account.source, .codexAuth)
+        XCTAssertEqual(account.accessToken, codexToken)
+        XCTAssertEqual(account.authSource, codexPath.path)
+        XCTAssertEqual(account.expiresAt, Date(timeIntervalSince1970: Double(now + 3600)))
+        XCTAssertEqual(account.alternateAccounts.map(\.accessToken), [openCodeToken])
+        XCTAssertEqual(account.alternateAccounts.map(\.authSource), [openCodePath.path])
+        XCTAssertEqual(account.externalUsageAccountId, "external-override")
+        XCTAssertEqual(account.refreshToken, includeMultiAuth ? "fixture-multi-refresh" : nil)
+        XCTAssertFalse(manager.canRefreshOpenAIMultiAuthAccount(account))
+    }
+
+    func testNativeOAuthAccountSelectionUsesExpiryFromBothFiles() throws {
+        let now = Int(Date().timeIntervalSince1970)
+        let openCodeJWT = makeTestJWT(payload: """
+        {"exp":\(now - 60),"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}}
+        """)
+        let codexJWT = makeTestJWT(payload: """
+        {"exp":\(now + 3600),"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}}
+        """)
+        let manager = TokenManager.shared
+        let codexData = Data("""
+        {"tokens":{"access_token":"\(codexJWT)","refresh_token":"unused-synthetic-refresh"}}
+        """.utf8)
+        let tokens = try XCTUnwrap(JSONDecoder().decode(CodexAuth.self, from: codexData).tokens)
+        let codex = try XCTUnwrap(manager.makeCodexOAuthAccount(tokens, authSource: "codex-auth-fixture"))
+        XCTAssertEqual(codex.expiresAt, Date(timeIntervalSince1970: Double(now + 3600)))
+        XCTAssertNil(codex.refreshToken)
+
+        let openCodeCases: [(String, Int, Int)] = [
+            (openCodeJWT, 0, now - 60),
+            ("opaque-token", (now - 120) * 1000, now - 120),
+            ("valid-opaque-token", (now + 120) * 1000, now + 120)
+        ]
+        for (access, expires, expectedExpiry) in openCodeCases {
+            let data = Data("""
+            {"openai":{"type":"oauth","access":"\(access)","accountId":"test-account","expires":\(expires)}}
+            """.utf8)
+            let oauth = try XCTUnwrap(JSONDecoder().decode(OpenCodeAuth.self, from: data).openai)
+            let openCode = manager.makeOpenCodeOAuthAccount(oauth, authSource: "opencode-auth-fixture")
+            XCTAssertEqual(openCode.expiresAt, Date(timeIntervalSince1970: Double(expectedExpiry)))
+            let results = manager.dedupeOpenAIAccounts([openCode, codex])
+            XCTAssertEqual(results.count, 1)
+            let selected = try XCTUnwrap(results.first)
+            let expected = expectedExpiry < now ? codex : openCode
+            XCTAssertEqual(selected.source, expected.source)
+            XCTAssertEqual(selected.accessToken, expected.accessToken)
+            XCTAssertEqual(selected.authSource, expected.authSource)
+        }
+    }
+
+    func testNativeOAuthDoesNotMergeDistinctAccountIDsWithSameEmail() {
+        let accounts = [OpenAIAuthSource.opencodeAuth, .codexAuth].map { source in
+            OpenAIAuthAccount(
+                accessToken: source == .opencodeAuth ? "open-token" : "codex-token",
+                accountId: source == .opencodeAuth ? "first-workspace" : "second-workspace",
+                externalUsageAccountId: nil,
+                email: "synthetic@example.com",
+                authSource: "auth-fixture",
+                sourceLabels: [],
+                source: source,
+                credentialType: .oauthBearer
+            )
+        }
+        let results = TokenManager.shared.dedupeOpenAIAccounts(accounts)
+        XCTAssertEqual(results.compactMap(\.accountId), ["first-workspace", "second-workspace"])
+        XCTAssertTrue(results.allSatisfy { $0.alternateAccounts.isEmpty })
+    }
+
     func testCodexEndpointConfigurationDefaultsToChatGPT() {
         let configuration = TokenManager.shared.codexEndpointConfiguration(from: nil)
 
