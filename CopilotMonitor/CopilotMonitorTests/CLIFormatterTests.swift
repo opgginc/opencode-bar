@@ -503,7 +503,8 @@ final class CLIFormatterTests: XCTestCase {
         XCTAssertNil(claude["sevenDayResetsAt"])
     }
 
-    /// With several accounts, each entry must carry its own windows.
+    /// With several accounts, each entry must carry its own windows. The top level must not,
+    /// because its totals come from the most used account and its details from the first.
     func testClaudeJSONIncludesWindowsPerAccount() throws {
         let accounts = [(8.0, 18.0), (40.0, 60.0)].enumerated().map { index, windows in
             ProviderAccountResult(
@@ -519,6 +520,29 @@ final class CLIFormatterTests: XCTestCase {
         let entries = try XCTUnwrap(claude["accounts"] as? [[String: Any]])
         XCTAssertEqual(entries.map { $0["fiveHourUsage"] as? Double }, [8, 40])
         XCTAssertEqual(entries.map { $0["sevenDayUsage"] as? Double }, [18, 60])
+        XCTAssertEqual(claude["usagePercentage"] as? Double, 60)
+        for field in ["fiveHourUsage", "fiveHourResetsAt", "sevenDayUsage", "sevenDayResetsAt"] {
+            XCTAssertNil(claude[field], "\(field) must only appear per account")
+        }
+    }
+
+    /// An account without usage data (e.g. an expired login) must not hide the working account's windows.
+    func testClaudeJSONKeepsWindowsWithOneUsableAccount() throws {
+        let usage = ProviderUsage.quotaBased(remaining: 82, entitlement: 100, overagePermitted: false)
+        let details = claudeDetails(fiveHour: 8, sevenDay: 18)
+        let accounts = [
+            ProviderAccountResult(accountIndex: 0, accountId: "working", usage: usage, details: details),
+            ProviderAccountResult(
+                accountIndex: 1,
+                accountId: "expired",
+                usage: .quotaBased(remaining: 0, entitlement: 0, overagePermitted: false),
+                details: DetailedUsage(authErrorMessage: "Token expired")
+            )
+        ]
+        let claude = try claudeJSON(ProviderResult(usage: usage, details: details, accounts: accounts))
+
+        XCTAssertEqual(claude["fiveHourUsage"] as? Double, 8)
+        XCTAssertEqual(claude["sevenDayUsage"] as? Double, 18)
     }
 
     // MARK: - Balance-style pay-as-you-go formatter tests (DeepSeek)

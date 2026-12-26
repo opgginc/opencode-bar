@@ -758,7 +758,10 @@ struct JSONFormatter {
                 }
             }
 
-            if identifier == .claude, let details = result.details {
+            // With several usable accounts, usagePercentage comes from the most used one but
+            // details from the first, so the windows are only reported per account.
+            let accountsWithUsage = result.accounts?.filter { ($0.usage.totalEntitlement ?? 0) > 0 }.count ?? 0
+            if identifier == .claude, accountsWithUsage <= 1, let details = result.details {
                 providerDict.merge(claudeWindowFields(details)) { _, new in new }
             }
 
