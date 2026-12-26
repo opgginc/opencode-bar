@@ -758,6 +758,13 @@ struct JSONFormatter {
                 }
             }
 
+            // With several usable accounts, usagePercentage comes from the most used one but
+            // details from the first, so the windows are only reported per account.
+            let accountsWithUsage = result.accounts?.filter { ($0.usage.totalEntitlement ?? 0) > 0 }.count ?? 0
+            if identifier == .claude, accountsWithUsage <= 1, let details = result.details {
+                providerDict.merge(claudeWindowFields(details)) { _, new in new }
+            }
+
             if identifier == .openCodeGo {
                 if let fiveHourUsage = result.details?.fiveHourUsage {
                     providerDict["fiveHourUsage"] = fiveHourUsage
@@ -865,6 +872,9 @@ struct JSONFormatter {
                     if let authSource = account.details?.authSource {
                         accountDict["authSource"] = authSource
                     }
+                    if identifier == .claude, let details = account.details {
+                        accountDict.merge(claudeWindowFields(details)) { _, new in new }
+                    }
                     accountDict["usagePercentage"] = account.usage.usagePercentage
 
                     switch account.usage {
@@ -897,6 +907,25 @@ struct JSONFormatter {
         }
 
         return jsonString
+    }
+
+    /// Used percent and reset time of Claude's 5-hour and 7-day windows.
+    private static func claudeWindowFields(_ details: DetailedUsage) -> [String: Any] {
+        let formatter = ISO8601DateFormatter()
+        var fields: [String: Any] = [:]
+        if let fiveHourUsage = details.fiveHourUsage {
+            fields["fiveHourUsage"] = fiveHourUsage
+        }
+        if let fiveHourReset = details.fiveHourReset {
+            fields["fiveHourResetsAt"] = formatter.string(from: fiveHourReset)
+        }
+        if let sevenDayUsage = details.sevenDayUsage {
+            fields["sevenDayUsage"] = sevenDayUsage
+        }
+        if let sevenDayReset = details.sevenDayReset {
+            fields["sevenDayResetsAt"] = formatter.string(from: sevenDayReset)
+        }
+        return fields
     }
 }
 

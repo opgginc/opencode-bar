@@ -273,7 +273,11 @@ $ opencodebar status --json
     "remaining": 23,
     "entitlement": 100,
     "usagePercentage": 77,
-    "overagePermitted": false
+    "overagePermitted": false,
+    "fiveHourUsage": 40,
+    "fiveHourResetsAt": "2026-12-26T14:40:00Z",
+    "sevenDayUsage": 77,
+    "sevenDayResetsAt": "2026-12-29T08:00:00Z"
   },
   "copilot": {
     "type": "quota-based",
@@ -337,6 +341,8 @@ $ opencodebar status --json
   }
 }
 ```
+
+Claude reports its 5-hour and 7-day windows at the top level. With several usable Claude accounts, they appear only in each `accounts` entry.
 
 #### Use Cases
 
