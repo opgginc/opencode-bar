@@ -1052,7 +1052,7 @@ final class StatusBarController: NSObject {
             add(details?.fiveHourUsage, priority: .hourly)
         case .tavilySearch, .braveSearch:
             add(details?.mcpUsagePercent, priority: .monthly)
-        case .antigravity, .geminiCLI, .openRouter, .openCode, .openCodeZen, .deepSeek:
+        case .antigravity, .geminiCLI, .openRouter, .openCode, .openCodeZen, .deepSeek, .kunavo:
             break
         }
 
@@ -1678,7 +1678,7 @@ final class StatusBarController: NSObject {
 
          var hasPayAsYouGo = false
 
-            let payAsYouGoOrder: [ProviderIdentifier] = [.openRouter, .openCodeZen, .deepSeek]
+            let payAsYouGoOrder: [ProviderIdentifier] = [.openRouter, .openCodeZen, .deepSeek, .kunavo]
             for identifier in payAsYouGoOrder {
                 guard isProviderEnabled(identifier) else { continue }
 
@@ -1693,7 +1693,7 @@ final class StatusBarController: NSObject {
                 } else if let result {
                     if case .payAsYouGo(_, let cost, _) = result.usage {
                         hasPayAsYouGo = true
-                        // Balance-style providers (DeepSeek) leave `cost` nil and
+                        // Balance-style providers leave `cost` nil and
                         // surface the remaining balance through details.
                         let costValue = cost ?? result.details?.creditsBalance ?? 0.0
                         let title: String
@@ -3109,7 +3109,7 @@ final class StatusBarController: NSObject {
             image = NSImage(named: "TavilyIcon")
         case .braveSearch:
             image = NSImage(named: "BraveSearchIcon")
-        case .deepSeek:
+        case .deepSeek, .kunavo:
             image = NSImage(systemSymbolName: identifier.iconName, accessibilityDescription: identifier.displayName)
         }
 

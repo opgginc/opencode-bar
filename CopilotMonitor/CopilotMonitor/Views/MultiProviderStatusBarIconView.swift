@@ -174,6 +174,8 @@ final class MultiProviderStatusBarIconView: NSView {
             iconName = "BraveSearchIcon"
         case .deepSeek:
             iconName = "dollarsign.circle"
+        case .kunavo:
+            iconName = alert.identifier.iconName
         }
 
         let icon: NSImage

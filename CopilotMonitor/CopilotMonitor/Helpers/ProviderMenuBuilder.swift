@@ -72,6 +72,15 @@ extension StatusBarController {
         let subscriptionAccountId = resolvedSubscriptionAccountId(details: details, fallback: accountId)
 
         switch identifier {
+        case .kunavo:
+            if let balance = details.kunavoBalance {
+                for text in Self.kunavoBalanceRowTexts(balance) {
+                    let item = NSMenuItem()
+                    item.view = createDisabledLabelView(text: text, multiline: true)
+                    submenu.addItem(item)
+                }
+            }
+
         case .deepSeek:
             let rows = balanceInfos.map { Self.deepSeekBalanceRowTexts(balanceInfos: $0) } ?? []
             for text in rows.isEmpty ? ["Balance: Unavailable"] : rows {
@@ -1082,8 +1091,29 @@ extension StatusBarController {
         }
     }
 
+    static func kunavoBalanceRowTexts(_ balance: KunavoBalance) -> [String] {
+        var rows = [
+            "Wallet available: \(KunavoBalance.dollars(balance.availableUsd))",
+            "Reserved: \(KunavoBalance.dollars(balance.reservedUsd))"
+        ]
+        let limits = balance.monthlyLimits
+        guard let first = limits.first else { return rows }
+        let commonReset = limits.allSatisfy { $0.limit.resetsAt == first.limit.resetsAt }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm zzz"
+        for (scope, limit) in limits {
+            let left = KunavoBalance.dollars(limit.remainingUsd)
+            let cap = KunavoBalance.dollars(limit.limitUsd)
+            rows.append("\(scope.capitalized): \(left) of \(cap) left this month")
+            if !commonReset { rows.append("Resets: \(formatter.string(from: limit.resetsAt))") }
+        }
+        if commonReset { rows.append("Resets: \(formatter.string(from: first.limit.resetsAt))") }
+        return rows
+    }
+
     /// Show funded currencies in the menu and status bar. Show all when none is funded.
     static func balanceStatusText(for result: ProviderResult) -> String? {
+        if let wallet = result.details?.kunavoBalance { return wallet.statusText }
         guard let balances = result.remainingBalanceInfos else { return nil }
         let funded = balances.filter(\.isFunded)
         return (funded.isEmpty ? balances : funded)

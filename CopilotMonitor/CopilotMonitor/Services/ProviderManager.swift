@@ -47,7 +47,8 @@ actor ProviderManager {
             SyntheticProvider(),
             TavilySearchProvider(),
             BraveSearchProvider(),
-            DeepSeekProvider()
+            DeepSeekProvider(),
+            KunavoProvider()
         ]
     }
 
@@ -281,6 +282,9 @@ actor ProviderManager {
             logger.error("🔴 [ProviderManager] ✗ \(provider.identifier.displayName) fetch failed: \(errorMessage)")
             debugLog("🔴 ✗ \(provider.identifier.displayName) fetch failed: \(errorMessage)")
 
+            // Kunavo budgets are scoped to the active key. If the user
+            // switched or removed it, a prior snapshot can be misleading.
+            if identifier == .kunavo { cachedResults[identifier] = nil }
             let cached = cachedResults[identifier]
             if cached != nil {
                 logger.warning("🟡 [ProviderManager] Using cached value for \(provider.identifier.displayName)")
