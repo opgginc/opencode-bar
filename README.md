@@ -41,6 +41,7 @@ Download the latest `.dmg` file from the [**Releases**](https://github.com/opggi
 | Provider | Type | Key Metrics |
 |----------|------|-------------|
 | **OpenRouter** | Pay-as-you-go | Credits balance, daily/weekly/monthly cost |
+| **Kunavo** | Pay-as-you-go | Available USD after holds, reserved funds, monthly key, group and account limits |
 | **OpenCode Zen** | Pay-as-you-go | Daily history (30 days), model breakdown |
 | **GitHub Copilot Add-on** | Pay-as-you-go | Usage-based billing after exceeding quota |
 | **Claude** | Quota-based | 5h/7d usage windows, Sonnet/Opus breakdown |
@@ -243,6 +244,12 @@ OpenRouter            Pay-as-you-go    -           $37.42 spent
 - MiniMax Coding Plan is resolved from the OpenCode credential entry `minimax-coding-plan`.
 - OpenCode Bar uses the Coding Plan remains endpoint and converts it into used percentages for the menu bar app and CLI.
 - MiniMax response fields `current_interval_usage_count` and `current_weekly_usage_count` behave as remaining counts despite their names, so OpenCode Bar calculates used percent as `total - remaining`.
+
+#### Kunavo Notes
+
+- OpenCode Bar uses the active `kunavo` entry in OpenCode's credential store for one authenticated [balance request](https://kunavo.com/docs/usage#balance) per refresh. This is a normal API key with spending capability. The provider only makes a GET request and never sends a generation request.
+- A wallet with $5.00 and $3.52 reserved shows $1.48 available. A monthly limit can still block a request. The submenu lists the remaining amounts and reset times for each configured limit. The same request can count toward all three limits. They are never added together or included in the spending total.
+- `opencodebar provider kunavo --json` preserves sub-cent precision in `availableUsd` and `reservedUsd`. The `monthlyLimits` object contains only configured scopes (`key`, `group`, `account`). A zero limit is shown explicitly.
 
 #### DeepSeek Notes
 

@@ -218,6 +218,7 @@ struct OpenCodeAuth: Codable {
     let githubCopilot: OAuth?
     let openrouter: APIKey?
     let deepseek: APIKey?
+    let kunavo: APIKey?
     let opencode: APIKey?
     let openCodeGo: APIKey?
     let kimiForCoding: APIKey?
@@ -228,7 +229,7 @@ struct OpenCodeAuth: Codable {
     let chutes: APIKey?
 
     enum CodingKeys: String, CodingKey {
-        case anthropic, openai, openrouter, opencode, synthetic, chutes, deepseek
+        case anthropic, openai, openrouter, opencode, synthetic, chutes, deepseek, kunavo
         case openCodeGo = "opencode-go"
         case githubCopilot = "github-copilot"
         case kimiForCoding = "kimi-for-coding"
@@ -244,6 +245,7 @@ struct OpenCodeAuth: Codable {
         githubCopilot: OAuth?,
         openrouter: APIKey?,
         deepseek: APIKey?,
+        kunavo: APIKey? = nil,
         opencode: APIKey?,
         openCodeGo: APIKey?,
         kimiForCoding: APIKey?,
@@ -259,6 +261,7 @@ struct OpenCodeAuth: Codable {
         self.githubCopilot = githubCopilot
         self.openrouter = openrouter
         self.deepseek = deepseek
+        self.kunavo = kunavo
         self.opencode = opencode
         self.openCodeGo = openCodeGo
         self.kimiForCoding = kimiForCoding
@@ -280,6 +283,7 @@ struct OpenCodeAuth: Codable {
         githubCopilot = Self.decodeLossyIfPresent(OAuth.self, from: container, forKey: .githubCopilot)
         openrouter = Self.decodeLossyIfPresent(APIKey.self, from: container, forKey: .openrouter)
         deepseek = Self.decodeLossyIfPresent(APIKey.self, from: container, forKey: .deepseek)
+        kunavo = Self.decodeLossyIfPresent(APIKey.self, from: container, forKey: .kunavo)
         opencode = Self.decodeLossyIfPresent(APIKey.self, from: container, forKey: .opencode)
         openCodeGo = Self.decodeLossyIfPresent(APIKey.self, from: container, forKey: .openCodeGo)
         kimiForCoding = Self.decodeLossyIfPresent(APIKey.self, from: container, forKey: .kimiForCoding)
@@ -295,6 +299,7 @@ struct OpenCodeAuth: Codable {
            githubCopilot == nil,
            openrouter == nil,
            deepseek == nil,
+           kunavo == nil,
            opencode == nil,
            openCodeGo == nil,
            kimiForCoding == nil,
@@ -333,6 +338,7 @@ struct OpenCodeAuth: Codable {
         try container.encodeIfPresent(githubCopilot, forKey: .githubCopilot)
         try container.encodeIfPresent(openrouter, forKey: .openrouter)
         try container.encodeIfPresent(deepseek, forKey: .deepseek)
+        try container.encodeIfPresent(kunavo, forKey: .kunavo)
         try container.encodeIfPresent(opencode, forKey: .opencode)
         try container.encodeIfPresent(openCodeGo, forKey: .openCodeGo)
         try container.encodeIfPresent(kimiForCoding, forKey: .kimiForCoding)
@@ -4519,6 +4525,19 @@ final class TokenManager: @unchecked Sendable {
     func getDeepSeekAPIKey() -> String? {
         guard let auth = readOpenCodeAuth() else { return nil }
         return auth.deepseek?.key
+    }
+
+    /// Only send normal Kunavo inference keys to the fixed balance endpoint.
+    /// An OAuth token or a custom provider with a matching name is not sufficient.
+    func getKunavoAPIKey() -> String? {
+        guard let entry = readOpenCodeAuth()?.kunavo,
+              entry.type == "api" || entry.type == "apiKey",
+              entry.key.hasPrefix("sk-kn-"), !entry.key.hasPrefix("sk-kn-mgmt-"),
+              entry.key.count > "sk-kn-".count,
+              entry.key.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
+            return nil
+        }
+        return entry.key
     }
 
     func getOpenCodeAPIKey() -> String? {

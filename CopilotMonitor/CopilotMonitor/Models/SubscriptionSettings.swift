@@ -243,6 +243,8 @@ struct ProviderSubscriptionPresets {
             return chutes
         case .deepSeek:
             return deepSeek
+        case .kunavo:
+            return []
         }
     }
 }

@@ -189,6 +189,7 @@ struct DetailedUsage {
     let balanceCurrency: String?
     let balanceGranted: Double?
     let balanceToppedUp: Double?
+    let kunavoBalance: KunavoBalance?
 
     /// Currency symbol for `balanceCurrency` (e.g. "USD" -> "$", "CNY" -> "¥").
     /// Falls back to the raw code with a trailing space for unknown currencies.
@@ -322,6 +323,7 @@ struct DetailedUsage {
         balanceCurrency: String? = nil,
         balanceGranted: Double? = nil,
         balanceToppedUp: Double? = nil,
+        kunavoBalance: KunavoBalance? = nil,
         chutesMonthlyValueCapUSD: Double? = nil,
         chutesMonthlyValueUsedUSD: Double? = nil,
         chutesMonthlyValueUsedPercent: Double? = nil,
@@ -412,6 +414,7 @@ struct DetailedUsage {
         self.balanceCurrency = balanceCurrency
         self.balanceGranted = balanceGranted
         self.balanceToppedUp = balanceToppedUp
+        self.kunavoBalance = kunavoBalance
         self.chutesMonthlyValueCapUSD = chutesMonthlyValueCapUSD
         self.chutesMonthlyValueUsedUSD = chutesMonthlyValueUsedUSD
         self.chutesMonthlyValueUsedPercent = chutesMonthlyValueUsedPercent
@@ -473,7 +476,7 @@ extension DetailedUsage: Codable {
         case codexPrimaryWindowLabel, codexPrimaryWindowHours, codexSecondaryWindowLabel, codexSecondaryWindowHours
         case sparkUsage, sparkReset, sparkSecondaryUsage, sparkSecondaryReset, sparkWindowLabel
         case sparkPrimaryWindowLabel, sparkPrimaryWindowHours, sparkSecondaryWindowLabel, sparkSecondaryWindowHours
-        case creditsBalance, planType, balanceCurrency, balanceGranted, balanceToppedUp
+        case creditsBalance, planType, balanceCurrency, balanceGranted, balanceToppedUp, kunavoBalance
         case chutesMonthlyValueCapUSD, chutesMonthlyValueUsedUSD, chutesMonthlyValueUsedPercent
         case openCodeGoMonthlyUsage, openCodeGoMonthlyReset, openCodeGoModelCount
         case extraUsageEnabled
@@ -533,6 +536,7 @@ extension DetailedUsage: Codable {
         balanceCurrency = try container.decodeIfPresent(String.self, forKey: .balanceCurrency)
         balanceGranted = try container.decodeIfPresent(Double.self, forKey: .balanceGranted)
         balanceToppedUp = try container.decodeIfPresent(Double.self, forKey: .balanceToppedUp)
+        kunavoBalance = try container.decodeIfPresent(KunavoBalance.self, forKey: .kunavoBalance)
         chutesMonthlyValueCapUSD = try container.decodeIfPresent(Double.self, forKey: .chutesMonthlyValueCapUSD)
         chutesMonthlyValueUsedUSD = try container.decodeIfPresent(Double.self, forKey: .chutesMonthlyValueUsedUSD)
         chutesMonthlyValueUsedPercent = try container.decodeIfPresent(Double.self, forKey: .chutesMonthlyValueUsedPercent)
@@ -626,6 +630,7 @@ extension DetailedUsage: Codable {
         try container.encodeIfPresent(balanceCurrency, forKey: .balanceCurrency)
         try container.encodeIfPresent(balanceGranted, forKey: .balanceGranted)
         try container.encodeIfPresent(balanceToppedUp, forKey: .balanceToppedUp)
+        try container.encodeIfPresent(kunavoBalance, forKey: .kunavoBalance)
         try container.encodeIfPresent(chutesMonthlyValueCapUSD, forKey: .chutesMonthlyValueCapUSD)
         try container.encodeIfPresent(chutesMonthlyValueUsedUSD, forKey: .chutesMonthlyValueUsedUSD)
         try container.encodeIfPresent(chutesMonthlyValueUsedPercent, forKey: .chutesMonthlyValueUsedPercent)
@@ -722,6 +727,20 @@ struct JSONFormatter {
                     }
                     if let toppedUp = details.balanceToppedUp {
                         providerDict["toppedUpBalance"] = toppedUp
+                    }
+                    if let wallet = details.kunavoBalance {
+                        providerDict["availableUsd"] = wallet.availableUsd
+                        providerDict["reservedUsd"] = wallet.reservedUsd
+                        let formatter = ISO8601DateFormatter()
+                        var limits: [String: [String: Any]] = [:]
+                        for (scope, limit) in wallet.monthlyLimits {
+                            limits[scope] = [
+                                "limitUsd": limit.limitUsd, "spentUsd": limit.spentUsd,
+                                "remainingUsd": limit.remainingUsd,
+                                "resetsAt": formatter.string(from: limit.resetsAt)
+                            ]
+                        }
+                        providerDict["monthlyLimits"] = limits
                     }
                 }
                 if let balanceInfos = result.remainingBalanceInfos {
@@ -1231,6 +1250,11 @@ struct TableFormatter {
 
             if let cost = cost {
                 metrics += String(format: "$%.2f spent", cost)
+            } else if let wallet = result.details?.kunavoBalance {
+                metrics = "\(wallet.statusText), \(KunavoBalance.dollars(wallet.reservedUsd)) reserved"
+                for (scope, limit) in wallet.monthlyLimits {
+                    metrics += ", \(scope) \(KunavoBalance.dollars(limit.remainingUsd)) left this month"
+                }
             } else if let balanceInfos = result.remainingBalanceInfos {
                 metrics = balanceInfos.map { balance in
                     String(format: "%@%.2f %@ remaining", balance.currencySymbol, balance.totalBalance, balance.currency)
